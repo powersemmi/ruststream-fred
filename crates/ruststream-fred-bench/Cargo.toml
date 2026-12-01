@@ -26,7 +26,7 @@ testing = ["ruststream-fred/testing"]
 [dev-dependencies]
 # The code-cost benchmarks: callgrind and DHAT through gungraun, at the release the core pins.
 # `just bench-code` installs the runner of the same release.
-gungraun = "=0.20.0"
+gungraun = "=0.20.1"
 ruststream-fred.workspace = true
 # `macros` and `json` are for the framework loop alone: it is the service a user writes, so it is
 # written the way a user writes one.
