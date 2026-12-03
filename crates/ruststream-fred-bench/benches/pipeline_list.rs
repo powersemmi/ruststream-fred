@@ -1,12 +1,14 @@
 // The harness macros generate the group module, its items and the paths between them, and a
 // benchmark function takes its setup value by value because the harness owns the drop; the
 // crate's lints are written for the library surface, not for generated benchmark scaffolding.
+// The generated measured section holds the harness's perf lock until it ends, on purpose.
 #![allow(
     missing_docs,
     unused_qualifications,
     unreachable_pub,
     clippy::must_use_candidate,
-    clippy::needless_pass_by_value
+    clippy::needless_pass_by_value,
+    clippy::significant_drop_tightening
 )]
 //! The reliable list scenario with a window: `.pipeline()` claims a fetch with one pipeline of
 //! `LMOVE` and sends the `LREM` settles together, and `.pipeline().atomic()` wraps each delivery's
