@@ -266,8 +266,8 @@ impl RedisGroupPosition {
 ///   where the group is reading.
 /// * It does not carry the native delivery count over. A replayed entry is read as a new
 ///   delivery, and Redis counts it from one again, so a `max_attempts` declaration at the mount
-///   site that reads this count caps from the replay on; the framework retry-count header only
-///   moves on an actual retry.
+///   site that reads this count caps from the replay on. The framework retry-count header only
+///   moves on an actual retry, so a replayed retry copy still counts the deliveries it carries.
 ///
 /// # Timing
 ///

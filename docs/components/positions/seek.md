@@ -22,7 +22,7 @@ A seek leaves three things alone.
 Entries delivered and not yet acknowledged stay in the pending entries list, where a [`reclaim`](../streams/reclaim.md) subscription can take them.
 Copies waiting in a delay queue are appended when they fall due, wherever the group reads.
 A replayed entry is delivered as a new one: Redis starts its delivery count in the pending entries list over at one.
-So a cap that reads that count, on a [`claiming`](../streams/claiming.md) or a `reclaim` subscription, counts from the replay, and the retry-count header the entry carries stays as it was.
+So a cap that reads that count, on a [`claiming`](../streams/claiming.md) or a `reclaim` subscription, counts from the replay, plus the deliveries a retried copy carries in its retry-count header, which stays as it was.
 Seeking is a stream's: a list and a Pub/Sub channel hand each value out once and keep no read position.
 A seek after the service shut down returns an error.
 A position that has to hold on every start belongs in [`start_at`](./start-at.md).

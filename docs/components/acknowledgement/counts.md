@@ -20,9 +20,10 @@ The runtime reads the same count through [`redelivery_count`](api:ruststream::In
 That is the count a [`max_attempts`](./dead-letter.md) cap reads.
 A retried copy of an entry is a new entry, which Redis counts from one.
 The copy carries the deliveries made so far in [`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER), and `redelivery_count` adds them to Redis's count.
+The copy the runtime publishes for a [`retry_after`](./retry-after.md) on a `reclaim` subscription without a [delay queue](./delayed-retry.md) counts one delivery for the entry it replaces, however often that entry was claimed.
 The two headers above stay Redis's own, for the entry they arrive with.
 An entry a crashed worker took and never settled counts towards the cap, although no process saw it fail.
-A reclaiming read that found entries issues one `XPENDING` to learn their counts.
+A reclaiming read that found entries issues an `XPENDING` over their range to learn their counts.
 Every other subscription has no count from Redis, and its cap counts through the runtime's retry-count header instead.
 
 ## Example

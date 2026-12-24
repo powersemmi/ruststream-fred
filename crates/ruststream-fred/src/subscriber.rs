@@ -64,6 +64,9 @@ const XREADGROUP: &str = "XREADGROUP";
 /// mount site asked for instead.
 pub(crate) const PREFETCH: u64 = 64;
 
+/// How many pending entries one `XPENDING` of a reclaim lists.
+const PENDING_PAGE: usize = 128;
+
 /// Where a group the server lost starts again: the first entry of the stream.
 const RECREATED_GROUP_START: &str = "0";
 
@@ -461,20 +464,23 @@ impl<Env: Envelope> RedisSubscriber<Env> {
             tokio::time::sleep(self.block).await;
             return Ok(Vec::new());
         }
-        self.enrich_reclaimed(entries, count).await
+        self.enrich_reclaimed(entries).await
     }
 
     /// Annotates reclaimed entries with their native delivery count and idle time.
     ///
-    /// `XAUTOCLAIM` does not report either, so this costs one `XPENDING` per read that found
+    /// `XAUTOCLAIM` does not report either, so this costs an `XPENDING` per read that found
     /// something - not per entry. It is what the mode answers `redelivery_count` with, which is
     /// how a `max_attempts` declaration at the mount site reaches a reclaimed delivery.
     async fn enrich_reclaimed(
         &self,
         entries: Vec<XReadValue<String, String, Vec<u8>>>,
-        limit: u64,
     ) -> Result<Vec<Entry>, RedisError> {
-        let meta = self.pending_meta(limit).await?;
+        // `XAUTOCLAIM` answers in the order of the ids.
+        let (Some((first, _)), Some((last, _))) = (entries.first(), entries.last()) else {
+            return Ok(Vec::new());
+        };
+        let meta = self.pending_meta(first, last).await?;
         let mut out = Vec::with_capacity(entries.len());
         for (id, fields) in entries {
             let (idle, count) = meta.get(&id).copied().unwrap_or((0, 0));
@@ -491,23 +497,44 @@ impl<Env: Envelope> RedisSubscriber<Env> {
         Ok(out)
     }
 
-    /// Maps each of this consumer's pending entry IDs to its `(idle_ms, delivery_count)` via
-    /// extended `XPENDING`, which - unlike `XAUTOCLAIM` - reports the native delivery count.
-    async fn pending_meta(&self, limit: u64) -> Result<HashMap<String, (u64, u64)>, RedisError> {
-        let rows: Vec<(String, String, u64, u64)> = self
-            .reader
-            .client()
-            .xpending(
-                self.key.as_str(),
-                self.group.as_str(),
-                (0_u64, "-", "+", limit, self.consumer.as_str()),
-            )
-            .await
-            .map_err(RedisError::stream)?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, _consumer, idle, count)| (id, (idle, count)))
-            .collect())
+    /// Maps each of this consumer's pending entry IDs from `first` to `last` to its
+    /// `(idle_ms, delivery_count)` via extended `XPENDING`, which - unlike `XAUTOCLAIM` - reports
+    /// the native delivery count.
+    ///
+    /// The range leaves out the entries in flight before `first`. Those between the two ends are
+    /// listed with the claimed ones, so a full page is followed by the next.
+    async fn pending_meta(
+        &self,
+        first: &str,
+        last: &str,
+    ) -> Result<HashMap<String, (u64, u64)>, RedisError> {
+        let page = u64::try_from(PENDING_PAGE).unwrap_or(u64::MAX);
+        let mut meta = HashMap::new();
+        let mut start = first.to_owned();
+        loop {
+            let rows: Vec<(String, String, u64, u64)> = self
+                .reader
+                .client()
+                .xpending(
+                    self.key.as_str(),
+                    self.group.as_str(),
+                    (0_u64, start.as_str(), last, page, self.consumer.as_str()),
+                )
+                .await
+                .map_err(RedisError::stream)?;
+            let next = rows
+                .last()
+                .filter(|(id, ..)| rows.len() >= PENDING_PAGE && id != last)
+                .map(|(id, ..)| format!("({id}"));
+            meta.extend(
+                rows.into_iter()
+                    .map(|(id, _consumer, idle, count)| (id, (idle, count))),
+            );
+            let Some(next) = next else {
+                return Ok(meta);
+            };
+            start = next;
+        }
     }
 }
 

@@ -119,7 +119,7 @@ That count includes the deliveries of a worker that stopped, so a refund that cr
 Every other subscription reads the retry-count header on the copies the runtime publishes, and the delay set raises it on every round as well.
 
 A [seek](../components/positions/seek.md) that replays entries delivers them again, as new deliveries.
-Redis counts a replayed entry's deliveries from one again, so a claiming subscription caps it from the replay on; the retry-count header does not move.
+Redis counts a replayed entry's deliveries from one again, so a claiming subscription caps it from the replay on; the retry-count header does not move, so a replayed copy still counts the deliveries it carries.
 
 ## Reading the dead letters
 
