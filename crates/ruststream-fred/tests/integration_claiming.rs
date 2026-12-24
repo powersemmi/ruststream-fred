@@ -19,9 +19,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fred::interfaces::StreamsInterface;
 use futures::StreamExt;
+use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::{
     Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
 };
+use ruststream_fred::DelayedRetry;
 use ruststream_fred::{
     ConnectedRedisBroker, DELIVERY_COUNT_HEADER, IDLE_MS_HEADER, RedisBroker, RedisError,
     RedisStream,
@@ -449,6 +451,48 @@ async fn a_delayed_retry_on_this_mode_schedules_nothing_and_keeps_the_entry() {
         "the claim back counts the attempt that asked for the delay",
     );
     second.ack().await.expect("ack");
+
+    drop(stream);
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// A delayed copy is a new entry, which the server counts from one. It carries the deliveries
+/// made so far, the stranded ones included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delayed_copy_keeps_the_deliveries_made_so_far() {
+    let Some(url) = env("REDIS_84_TEST_URL") else {
+        return;
+    };
+    let broker = standalone(url).await;
+    let key = unique_key("delayed_count");
+
+    orphan(&broker, &key, b"poison").await;
+    let mut sub = broker
+        .subscribe(
+            RedisStream::claiming(&key, CLAIM_EVERYTHING)
+                .group("workers")
+                .consumer("solo")
+                .block(BLOCK)
+                .delayed_retry(DelayedRetry::DurableZset {
+                    key: format!("{key}.delayed"),
+                    ttl: None,
+                }),
+        )
+        .await
+        .expect("subscribe claiming");
+    let mut stream = Box::pin(sub.stream());
+
+    let second = next(&mut stream).await.expect("claimed delivery");
+    assert_eq!(second.redelivery_count(), Some(2));
+    second
+        .nack_after(Duration::from_millis(50))
+        .await
+        .expect("schedule");
+
+    let copy = next(&mut stream).await.expect("the copy");
+    assert_eq!(copy.headers().get_str(RETRY_COUNT_HEADER), Some("2"));
+    assert_eq!(copy.redelivery_count(), Some(3));
+    copy.ack().await.expect("ack");
 
     drop(stream);
     broker.shutdown().await.expect("shutdown");

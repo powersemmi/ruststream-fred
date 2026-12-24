@@ -12,7 +12,7 @@ import TabItem from '@theme/TabItem';
 [`DelayedRetry::DurableZset`](api:ruststream_fred::DelayedRetry::DurableZset) parks a delayed delivery in a sorted set, so the retry survives a crash and fires at its due time.
 
 A stream subscription takes it with [`RedisStream::delayed_retry`](api:ruststream_fred::stream::RedisStream::delayed_retry).
-A [`retry_after`](./retry-after.md) then adds the entry to the sorted set with `ZADD`, scored by its due time, with its retry count raised by one.
+A [`retry_after`](./retry-after.md) then adds the entry to the sorted set with `ZADD`, scored by its due time, with the deliveries made so far in its retry-count header.
 The original is acknowledged with `XACK` once the entry is parked.
 Each read of the subscription sweeps the set and appends the entries that are due back onto the stream, each under a new id.
 Nothing about the delay lives in the service, so a restart or a crash loses no retry.

@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use fred::clients::Pool;
 use fred::interfaces::StreamsInterface;
+use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::{AckError, HeaderMap, IncomingMessage, Partitioned, Positioned, Settle};
 
-use crate::delay::DelayConfig;
-use crate::envelope::{EntryBody, Envelope, RustStream};
+use crate::delay::{DelayConfig, carried_deliveries};
+use crate::envelope::{EntryBody, Envelope, RustStream, SealError};
 use crate::error::RedisError;
 use crate::loopback::InFlight;
 use crate::seek::{EntryId, RedisGroupPosition, RedisGroupSeeker};
@@ -53,7 +54,10 @@ struct AckHandle {
 ///
 /// Settlement follows the republish-retry model: `ack` is `XACK`; a retry re-appends a copy of the
 /// entry to the same stream and then acks the original (at-least-once, so a duplicate is possible
-/// if the process crashes between the two); a drop acks the original.
+/// if the process crashes between the two); a drop acks the original. On a subscription that
+/// claims, the copy carries the deliveries made so far in
+/// [`RETRY_COUNT_HEADER`](ruststream::runtime::RETRY_COUNT_HEADER), where the envelope has room
+/// for it.
 ///
 /// On a [`claiming`](crate::RedisStream::claiming) subscription the retry is the read mode's own:
 /// the entry stays in the pending entries list, and the subscription's next read claims it back
@@ -160,6 +164,12 @@ impl<Env: Envelope> RedisMessage<Env> {
         std::mem::take(&mut self.flight)
     }
 
+    /// The deliveries made so far, this one included: the server's count of this entry, or one
+    /// on the fresh tail, and those the entry carries from the ones it is a copy of.
+    pub(crate) fn deliveries(&self) -> u64 {
+        deliveries(self.delivered, self.headers())
+    }
+
     /// Takes what a window settles this delivery with: its entry id, and the entry a retry
     /// republishes or schedules.
     pub(crate) fn into_settle(mut self) -> (String, EntryBody<Env>) {
@@ -205,15 +215,18 @@ impl<Env: Envelope> IncomingMessage for RedisMessage<Env> {
         Partitioned::partition_key(self)
     }
 
-    /// How many times the server has delivered this entry, counting this delivery.
+    /// How many times this message has been delivered, counting this delivery.
     ///
-    /// Answered on the two read modes that claim, from the count Redis keeps in the pending
-    /// entries list: [`claiming`](crate::RedisStream::claiming) is told the count as of the
-    /// previous delivery, so this one is added to it, and [`reclaim`](crate::RedisStream::reclaim)
-    /// reads `XPENDING` after the claim, where this delivery is already counted. The fresh tail
-    /// claims nothing and has no count of its own, so a cap on it is the runtime's header instead.
+    /// Answered on the two read modes that claim. The server's part comes from the count Redis
+    /// keeps in the pending entries list: [`claiming`](crate::RedisStream::claiming) is told the
+    /// count as of the previous delivery, so this one is added to it, and
+    /// [`reclaim`](crate::RedisStream::reclaim) reads `XPENDING` after the claim, where this
+    /// delivery is already counted. Redis counts an entry, and a retried copy is a new one, so the
+    /// deliveries the copy carries in the retry-count header are added. The fresh tail claims
+    /// nothing and has no count of its own, so a cap on it is the runtime's header instead.
     fn redelivery_count(&self) -> Option<u64> {
         self.delivered
+            .map(|_| deliveries(self.delivered, self.headers()))
     }
 }
 
@@ -235,7 +248,12 @@ impl<Env: Envelope> Settle for RedisMessage<Env> {
             return Ok(());
         }
         if requeue {
-            republish(&handle, &self.body).await?;
+            // The fresh tail has no count of its own, and its requeue keeps the headers as they
+            // are.
+            let made = self
+                .delivered
+                .map(|_| deliveries(self.delivered, self.body.headers(&handle.key)));
+            republish(&handle, &self.body, made).await?;
         }
         xack(&handle).await
     }
@@ -275,12 +293,14 @@ impl<Env: Envelope> Settle for RedisMessage<Env> {
         };
         // ZADD the delayed copy before XACK-ing the original, so a crash in between leaves a
         // duplicate (the scheduled copy plus the still-pending original) rather than a loss.
+        let headers = self.body.headers(&handle.key);
         cfg.schedule(
             &handle.pool,
             &handle.key,
             &handle.id,
             self.body.payload(),
-            self.body.headers(&handle.key),
+            headers,
+            deliveries(self.delivered, headers),
             delay,
             self.body.envelope(),
         )
@@ -298,10 +318,9 @@ fn broker_err(err: fred::error::Error) -> AckError {
 async fn republish<Env: Envelope>(
     handle: &AckHandle,
     body: &EntryBody<Env>,
+    made: Option<u64>,
 ) -> Result<(), AckError> {
-    let fields = body
-        .envelope()
-        .seal_entry(body.payload().to_vec(), body.headers(&handle.key))
+    let fields = seal_copy(body, &handle.key, made)
         .map_err(|err| AckError::Broker(Box::new(RedisError::seal(&handle.key, err))))?;
     let _: String = handle
         .pool
@@ -309,6 +328,35 @@ async fn republish<Env: Envelope>(
         .await
         .map_err(broker_err)?;
     Ok(())
+}
+
+/// The deliveries made so far to an entry the server delivered `delivered` times.
+fn deliveries(delivered: Option<u64>, headers: &HeaderMap) -> u64 {
+    delivered
+        .unwrap_or(1)
+        .saturating_add(carried_deliveries(headers))
+}
+
+/// Writes the copy a requeue appends. With `made`, the deliveries so far on a read mode that
+/// claims, the copy carries them in the retry-count header; on the fresh tail it keeps the headers
+/// it arrived with.
+pub(crate) fn seal_copy<Env: Envelope>(
+    body: &EntryBody<Env>,
+    key: &str,
+    made: Option<u64>,
+) -> Result<Vec<(String, Vec<u8>)>, SealError> {
+    let headers = body.headers(key);
+    let envelope = body.envelope();
+    let asis = || envelope.seal_entry(body.payload().to_vec(), headers);
+    let Some(made) = made else {
+        return asis();
+    };
+    let mut counted = headers.clone();
+    counted.insert(RETRY_COUNT_HEADER, made.to_string());
+    envelope
+        .seal_entry(body.payload().to_vec(), &counted)
+        // An envelope with no room for the count still requeues the entry.
+        .or_else(|_| asis())
 }
 
 async fn xack(handle: &AckHandle) -> Result<(), AckError> {
@@ -364,6 +412,14 @@ mod tests {
             RequeueMode::Republish,
             InFlight::default(),
         )
+    }
+
+    #[test]
+    fn the_deliveries_saturate_on_a_header_at_the_limit() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_COUNT_HEADER, u64::MAX.to_string());
+        assert_eq!(deliveries(Some(3), &headers), u64::MAX);
+        assert_eq!(deliveries(None, &headers), u64::MAX);
     }
 
     #[test]

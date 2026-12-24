@@ -202,14 +202,13 @@ fn decode_member(member: &[u8]) -> Option<(Bytes, HeaderMap)> {
     Some(unframe_own(body).unwrap_or_else(|| (Bytes::copy_from_slice(body), HeaderMap::new())))
 }
 
-/// The framework retry count a re-published copy carries next: the one on the delivery, plus this
-/// round.
-fn next_retry_count(headers: &HeaderMap) -> u64 {
+/// The deliveries made to the entries this one is a copy of, as the retry-count header carries
+/// them: zero where it is absent or is not a number.
+pub(crate) fn carried_deliveries(headers: &HeaderMap) -> u64 {
     headers
         .get_str(RETRY_COUNT_HEADER)
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0)
-        + 1
 }
 
 fn broker_err(err: fred::error::Error) -> AckError {
@@ -228,7 +227,7 @@ impl DelayConfig {
     }
 
     /// The `ZADD` a delayed redelivery owes: the score it is due at and the member that carries
-    /// it, with the retry-count header raised.
+    /// it, with `deliveries`, the deliveries made so far, in the retry-count header.
     ///
     /// # Errors
     ///
@@ -239,17 +238,18 @@ impl DelayConfig {
         id: &str,
         payload: &[u8],
         headers: &HeaderMap,
+        deliveries: u64,
         delay: Duration,
         envelope: &Env,
     ) -> Result<(f64, Vec<u8>), SealError> {
         let fire_at = self.now_ms().saturating_add(delay_millis(delay));
         let mut next = headers.clone();
-        next.insert(RETRY_COUNT_HEADER, next_retry_count(headers).to_string());
+        next.insert(RETRY_COUNT_HEADER, deliveries.to_string());
         envelope.seal_entry(payload.to_vec(), &next)?;
         Ok((as_score(fire_at), encode_member(id, payload, &next)))
     }
 
-    /// `ZADD`s a delayed copy of the message (retry count incremented) at `now + delay`,
+    /// `ZADD`s a delayed copy of the message (its retry count `deliveries`) at `now + delay`,
     /// refreshing the optional key TTL. The caller `XACK`s the original afterwards, so a crash in
     /// between leaves the scheduled copy (a duplicate) rather than losing the message.
     #[allow(
@@ -263,11 +263,12 @@ impl DelayConfig {
         id: &str,
         payload: &[u8],
         headers: &HeaderMap,
+        deliveries: u64,
         delay: Duration,
         envelope: &Env,
     ) -> Result<(), AckError> {
         let (score, member) = self
-            .scheduled(id, payload, headers, delay, envelope)
+            .scheduled(id, payload, headers, deliveries, delay, envelope)
             .map_err(|err| AckError::Broker(Box::new(RedisError::seal(stream_key, err))))?;
         let _: i64 = pool
             .zadd(
@@ -401,14 +402,14 @@ mod tests {
     }
 
     #[test]
-    fn next_retry_count_starts_at_one_and_increments() {
+    fn carried_deliveries_reads_the_header_and_nothing_else() {
         let mut headers = HeaderMap::new();
-        assert_eq!(next_retry_count(&headers), 1);
+        assert_eq!(carried_deliveries(&headers), 0);
         headers.insert(RETRY_COUNT_HEADER, "4");
-        assert_eq!(next_retry_count(&headers), 5);
-        // A malformed counter restarts from zero rather than panicking.
+        assert_eq!(carried_deliveries(&headers), 4);
+        // A malformed counter counts as none rather than panicking.
         headers.insert(RETRY_COUNT_HEADER, "not-a-number");
-        assert_eq!(next_retry_count(&headers), 1);
+        assert_eq!(carried_deliveries(&headers), 0);
     }
 
     #[test]

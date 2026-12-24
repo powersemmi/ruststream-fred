@@ -10,7 +10,7 @@ use fred::clients::{Client, Pipeline, Pool};
 use fred::error::Error;
 use fred::interfaces::{KeysInterface, ListInterface, SortedSetsInterface, StreamsInterface};
 use fred::types::Value;
-use ruststream::AckError;
+use ruststream::{AckError, IncomingMessage};
 
 use super::window::{Form, Segment, Sent};
 use crate::delay::DelayConfig;
@@ -19,7 +19,7 @@ use crate::error::RedisError;
 use crate::list::RedisListMessage;
 #[cfg(feature = "testing")]
 use crate::loopback::InFlight;
-use crate::message::RedisMessage;
+use crate::message::{RedisMessage, seal_copy};
 use crate::pubsub::RedisPubSubMessage;
 use crate::stream::RequeueMode;
 
@@ -133,11 +133,11 @@ impl<Env: Envelope> Form for StreamForm<Env> {
             drop(msg.into_settle());
             return Ok(());
         }
+        // Counted only on a read mode that claims; the fresh tail requeues the headers as they are.
+        let made = requeue.then(|| msg.redelivery_count()).flatten();
         let (id, body) = msg.into_settle();
         if requeue {
-            let fields = body
-                .envelope()
-                .seal_entry(body.payload().to_vec(), body.headers(&self.key))
+            let fields = seal_copy(&body, &self.key, made)
                 .map_err(|err| AckError::Broker(Box::new(RedisError::seal(&self.key, err))))?;
             ops.push(StreamOp::Republish(fields));
         }
@@ -158,6 +158,7 @@ impl<Env: Envelope> Form for StreamForm<Env> {
             }
             return Err(AckError::Unsupported);
         };
+        let made = msg.deliveries();
         let (id, body) = msg.into_settle();
         // Scheduled before the `XACK` of the original, in the same order the direct path takes,
         // so a failure between the two leaves a duplicate rather than a loss.
@@ -166,6 +167,7 @@ impl<Env: Envelope> Form for StreamForm<Env> {
                 &id,
                 body.payload(),
                 body.headers(&self.key),
+                made,
                 delay_by,
                 body.envelope(),
             )

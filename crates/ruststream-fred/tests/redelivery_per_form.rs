@@ -492,3 +492,64 @@ async fn a_windowed_pattern_moves_at_the_cap() {
 
     tb.shutdown().await.expect("shutdown");
 }
+
+#[subscriber(
+    RedisStream::claiming("orders", Duration::from_secs(60))
+        .group("workers")
+        .delayed_retry(DelayedRetry::DurableZset {
+            key: "orders.delayed".to_owned(),
+            ttl: None,
+        })
+)]
+async fn claiming_zset_never(order: &Order) -> HandlerOutcome {
+    let _ = order;
+    HandlerOutcome::retry_after(DELAY)
+}
+
+/// A delayed copy is a new entry, which the server counts from one. The cap counts the deliveries
+/// of the copies before it too, so a message that always fails reaches the dead letter.
+macro_rules! claiming_delayed_copies_reach_the_cap {
+    ($test:ident, $handler:expr) => {
+        #[tokio::test(start_paused = true)]
+        async fn $test() {
+            let app = RustStream::new(AppInfo::new("redelivery", "0.1.0")).with_broker(
+                RedisBroker::standalone(URL),
+                |b| {
+                    b.include($handler)
+                        .max_attempts(nonzero!(3u32))
+                        .dead_letter("orders.dead")
+                },
+            );
+            let tb = TestApp::start(app).await.expect("start");
+
+            tb.broker::<RedisBroker>()
+                .message(&Order { id: 1 })
+                .to("orders")
+                .publish()
+                .await
+                .expect("publish");
+            for _ in 0..6 {
+                tb.advance(DELAY).await.expect("advance");
+            }
+
+            tb.broker::<RedisBroker>()
+                .subscriber("orders")
+                .assert_called(3);
+            tb.broker::<RedisBroker>()
+                .published::<Order>("orders.dead")
+                .assert_called_once()
+                .with_header(RETRY_COUNT_HEADER, "3");
+
+            tb.shutdown().await.expect("shutdown");
+        }
+    };
+}
+
+claiming_delayed_copies_reach_the_cap!(
+    a_claiming_stream_reaches_the_cap_through_delayed_copies,
+    claiming_zset_never
+);
+claiming_delayed_copies_reach_the_cap!(
+    a_windowed_claiming_stream_reaches_the_cap_through_delayed_copies,
+    claiming_zset_never.pipeline()
+);

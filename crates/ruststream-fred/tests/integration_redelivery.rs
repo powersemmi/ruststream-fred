@@ -14,7 +14,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use fred::clients::Pool;
+use fred::interfaces::StreamsInterface;
+use fred::types::Value;
 
 use futures::StreamExt;
 use ruststream::runtime::RETRY_COUNT_HEADER;
@@ -22,7 +26,7 @@ use ruststream::{
     Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Subscriber,
 };
 use ruststream_fred::prelude::*;
-use ruststream_fred::{ConnectedRedisBroker, RedisListPublish, RedisPubSubPublish};
+use ruststream_fred::{ConnectedRedisBroker, DelayedRetry, RedisListPublish, RedisPubSubPublish};
 use serde::{Deserialize, Serialize};
 
 use crate::live;
@@ -455,4 +459,165 @@ async fn an_atomic_pattern_copy_and_its_dead_letter_leave_through_publish() {
         },
     );
     pattern_moves_at_the_cap(url, "atomic-pattern", app).await;
+}
+
+/// How long an entry is pending before a reclaim takes it.
+const IDLE: Duration = Duration::from_millis(200);
+
+#[subscriber(
+    RedisStream::reclaim(key("reclaim"), IDLE)
+        .group("workers")
+        .block(Duration::from_millis(50))
+)]
+async fn reclaim_handler(order: &Order) -> HandlerOutcome {
+    let _ = order;
+    HandlerOutcome::retry()
+}
+
+#[subscriber(
+    RedisStream::claiming(key("claiming"), IDLE)
+        .group("workers")
+        .block(Duration::from_millis(50))
+        .delayed_retry(DelayedRetry::DurableZset { key: key("claiming.delayed"), ttl: None })
+)]
+async fn claiming_zset_handler(order: &Order) -> HandlerOutcome {
+    let _ = order;
+    HandlerOutcome::retry_after(DELAY)
+}
+
+/// Waits for the dead-letter copy, while `ghost` takes each new entry of `source` and never
+/// settles it, the way a worker that dies mid-handler leaves it.
+async fn dead_letter_count<S: Subscriber>(
+    subscription: &mut S,
+    ghost: Option<(&Pool, &str)>,
+) -> String {
+    let mut deliveries = Box::pin(subscription.stream());
+    let until = Instant::now() + WAIT;
+    loop {
+        if let Some((pool, source)) = ghost {
+            let _: Value = pool
+                .xreadgroup("workers", "ghost", Some(1), Some(20), false, source, ">")
+                .await
+                .expect("ghost read");
+        }
+        if let Ok(next) = tokio::time::timeout(Duration::from_millis(20), deliveries.next()).await {
+            let delivered = next
+                .expect("the dead-letter subscription ended")
+                .unwrap_or_else(|_| panic!("the dead-letter subscription failed"));
+            return delivered
+                .headers()
+                .get_str(RETRY_COUNT_HEADER)
+                .expect("a retry count")
+                .to_owned();
+        }
+        assert!(
+            Instant::now() < until,
+            "the dead-letter destination received nothing: the cap never applied"
+        );
+    }
+}
+
+#[subscriber(
+    RedisStream::reclaim(key("reclaim.windowed"), IDLE)
+        .group("workers")
+        .block(Duration::from_millis(50))
+)]
+async fn windowed_reclaim_handler(order: &Order) -> HandlerOutcome {
+    let _ = order;
+    HandlerOutcome::retry()
+}
+
+/// A worker that dies on every copy and a reclaim that retries it: each requeue appends a new
+/// entry, and the cap still counts every delivery.
+macro_rules! reclaimed_poison_reaches_the_dead_letter {
+    ($test:ident, $handler:expr, $base:literal) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $test() {
+            let Some(url) = redis_url() else {
+                return;
+            };
+            let source = key($base);
+            let dead = key(concat!($base, ".dead"));
+            let app = RustStream::new(AppInfo::new("redelivery", "0.1.0")).with_broker(
+                RedisBroker::standalone(url.clone()),
+                |b| {
+                    b.include($handler)
+                        .max_attempts(nonzero!(3u32))
+                        .dead_letter(dead.clone())
+                },
+            );
+            let watcher = connected(&url).await;
+            let mut dead_letters = watcher
+                .subscribe(
+                    RedisStream::new(dead.clone())
+                        .group("check")
+                        .start_id(StreamStart::Beginning),
+                )
+                .await
+                .expect("watch the dead-letter stream");
+            let running = app.start().await.expect("start");
+            watcher
+                .publisher()
+                .publish(OutgoingMessage::new(source.as_str(), BODY), None)
+                .await
+                .expect("publish");
+
+            // Two deliveries to the ghost and two to the reclaim: the fourth is past the cap, and
+            // the dead-letter copy adds one to the two the requeued entry carried.
+            let pool = watcher.pool_handle().expect("a live pool");
+            let count = dead_letter_count(&mut dead_letters, Some((&pool, &source))).await;
+            assert_eq!(count, "3");
+
+            running.shutdown().await.expect("shutdown");
+            watcher.shutdown().await.expect("shutdown watcher");
+        }
+    };
+}
+
+reclaimed_poison_reaches_the_dead_letter!(
+    a_reclaimed_poison_entry_reaches_the_dead_letter,
+    reclaim_handler,
+    "reclaim"
+);
+reclaimed_poison_reaches_the_dead_letter!(
+    a_windowed_reclaimed_poison_entry_reaches_the_dead_letter,
+    windowed_reclaim_handler.pipeline(),
+    "reclaim.windowed"
+);
+
+/// The same for a claiming subscription whose delayed copies wait in a sorted set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claiming_stream_reaches_the_cap_through_delayed_copies() {
+    let Some(url) = live::url("REDIS_84_TEST_URL") else {
+        return;
+    };
+    let dead = key("claiming.dead");
+    let app = RustStream::new(AppInfo::new("redelivery", "0.1.0")).with_broker(
+        RedisBroker::standalone(url.clone()),
+        |b| {
+            b.include(claiming_zset_handler)
+                .max_attempts(nonzero!(3u32))
+                .dead_letter(dead.clone())
+        },
+    );
+    let watcher = connected(&url).await;
+    let mut dead_letters = watcher
+        .subscribe(
+            RedisStream::new(dead.clone())
+                .group("check")
+                .start_id(StreamStart::Beginning),
+        )
+        .await
+        .expect("watch the dead-letter stream");
+    let running = app.start().await.expect("start");
+    watcher
+        .publisher()
+        .publish(OutgoingMessage::new(key("claiming").as_str(), BODY), None)
+        .await
+        .expect("publish");
+
+    assert_eq!(dead_letter_count(&mut dead_letters, None).await, "3");
+
+    running.shutdown().await.expect("shutdown");
+    watcher.shutdown().await.expect("shutdown watcher");
 }

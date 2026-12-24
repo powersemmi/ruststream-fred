@@ -185,7 +185,8 @@ impl ReadMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequeueMode {
     /// Append a copy to the stream and ack the original. The retry is immediate, and the copy is
-    /// a new entry whose delivery count starts over.
+    /// a new entry whose delivery count Redis starts over; a claiming mode's copy carries the
+    /// deliveries made so far.
     Republish,
     /// Leave the entry in the pending entries list. The subscription's own next read claims it
     /// back once it has been idle `min_idle`, with the server's delivery count one higher, which

@@ -97,6 +97,7 @@ A list and a Pub/Sub subscription take the runtime's copy, which goes back to th
 channel. A pattern subscription names the destination of its copies at its mount site.
 
 A `max_attempts` cap counts attempts with one of two numbers, and the form decides which. The
-claiming and reclaim modes count with the server's delivery count from the pending entries list.
+claiming and reclaim modes count with the server's delivery count from the pending entries list,
+plus the deliveries a retried copy carries in its retry-count header.
 Every other form counts with the retry-count header that the copies carry, which the delay queue
 raises on every round.

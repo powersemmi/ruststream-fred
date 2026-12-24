@@ -1926,3 +1926,52 @@ async fn a_reliable_list_on_a_cluster_needs_its_two_keys_on_one_slot() {
     drop(simple_stream);
     broker.shutdown().await.expect("shutdown");
 }
+
+/// A requeued copy is a new entry, which the server counts from one. It carries the deliveries
+/// made so far, so the reclaim that takes it reports them beside the server's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_requeued_copy_keeps_the_deliveries_made_so_far() {
+    let Some(url) = env("REDIS_TEST_URL") else {
+        return;
+    };
+    let broker = standalone(url).await;
+    let key = unique_key("requeued_count");
+
+    let mut fresh = broker
+        .subscribe(RedisStream::new(&key).group("workers").consumer("dead"))
+        .await
+        .expect("subscribe worker");
+    let mut recovery = broker
+        .subscribe(
+            RedisStream::reclaim(&key, Duration::from_millis(20))
+                .group("workers")
+                .consumer("rec")
+                .block(Duration::from_millis(20)),
+        )
+        .await
+        .expect("subscribe recovery");
+    let mut fresh = Box::pin(fresh.stream());
+    let mut recovery = Box::pin(recovery.stream());
+    broker
+        .publisher()
+        .publish(OutgoingMessage::new(key.as_str(), b"poison"), None)
+        .await
+        .expect("publish");
+
+    // Stranded twice, then requeued on the third delivery.
+    drop(next(&mut fresh).await.expect("worker delivery"));
+    drop(next(&mut recovery).await.expect("first reclaim"));
+    let third = next(&mut recovery).await.expect("second reclaim");
+    assert_eq!(third.redelivery_count(), Some(3));
+    third.nack(true).await.expect("requeue");
+
+    let copy = next(&mut fresh).await.expect("the copy");
+    assert_eq!(copy.headers().get_str(RETRY_COUNT_HEADER), Some("3"));
+    drop(copy);
+    let claimed = next(&mut recovery).await.expect("the copy, reclaimed");
+    assert_eq!(claimed.redelivery_count(), Some(5));
+    claimed.ack().await.expect("ack");
+
+    drop((fresh, recovery));
+    broker.shutdown().await.expect("shutdown");
+}

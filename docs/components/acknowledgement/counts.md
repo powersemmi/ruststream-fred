@@ -1,7 +1,7 @@
 ---
 sidebar_position: 4
 title: Counts
-description: "The claiming modes report Redis's delivery count and idle time as headers, and a cap reads that count."
+description: "The claiming modes report Redis's delivery count and idle time as headers, and a cap counts with it."
 ---
 
 import Tabs from '@theme/Tabs';
@@ -9,7 +9,7 @@ import TabItem from '@theme/TabItem';
 
 # Counts
 
-The claiming modes report Redis's delivery count and idle time as headers, and a cap reads that count.
+The claiming modes report Redis's delivery count and idle time as headers, and a cap counts with it.
 
 A consumer group counts how often it has handed out each pending entry.
 The two stream modes that claim entries, [`claiming`](api:ruststream_fred::stream::RedisStream::claiming) and [`reclaim`](api:ruststream_fred::stream::RedisStream::reclaim), put that count on every delivery in [`DELIVERY_COUNT_HEADER`](api:ruststream_fred::DELIVERY_COUNT_HEADER).
@@ -18,6 +18,9 @@ A `claiming` delivery reports the attempts made before it, so a fresh entry carr
 A `reclaim` delivery reports the count including itself.
 The runtime reads the same count through [`redelivery_count`](api:ruststream::IncomingMessage::redelivery_count), which counts the current delivery in both modes.
 That is the count a [`max_attempts`](./dead-letter.md) cap reads.
+A retried copy of an entry is a new entry, which Redis counts from one.
+The copy carries the deliveries made so far in [`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER), and `redelivery_count` adds them to Redis's count.
+The two headers above stay Redis's own, for the entry they arrive with.
 An entry a crashed worker took and never settled counts towards the cap, although no process saw it fail.
 A reclaiming read that found entries issues one `XPENDING` to learn their counts.
 Every other subscription has no count from Redis, and its cap counts through the runtime's retry-count header instead.

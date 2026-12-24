@@ -19,7 +19,9 @@ use fred::interfaces::{KeysInterface, ListInterface, SortedSetsInterface, Stream
 use fred::types::Expiration;
 use fred::types::sorted_sets::Ordering as ZOrdering;
 use futures::{Stream, StreamExt};
-use ruststream::runtime::{App, AppInfo, HandlerOutcome, PublishExt, RustStream};
+use ruststream::runtime::{
+    App, AppInfo, HandlerOutcome, PublishExt, RETRY_COUNT_HEADER, RustStream,
+};
 use ruststream::subscriber;
 use ruststream::testing::{InProcess, TestApp, TestableBroker, expect_published};
 use ruststream::{
@@ -28,8 +30,9 @@ use ruststream::{
     RedeliveryAddressed, Serialized, Settle, Subscribe, Subscriber, SubscriptionSource,
     Transaction, TransactionalPublisher, nonzero,
 };
+use ruststream_fred::envelope::{Envelope, Location, SealError};
 use ruststream_fred::{
-    ConnectedRedisBroker, PARTITION_KEY_HEADER, RedisBroker, RedisError, RedisList,
+    ConnectedRedisBroker, NoOp, PARTITION_KEY_HEADER, RedisBroker, RedisError, RedisList,
     RedisListPublish, RedisMessage, RedisPubSub, RedisPubSubPattern, RedisPubSubPatternAtomic,
     RedisPubSubPatternPipeline, RedisPubSubPublish, RedisPublishSteps, RedisStream, StreamStart,
 };
@@ -856,6 +859,147 @@ async fn an_unacknowledged_entry_stays_pending_until_claimed() {
         "delivered twice, counting this one"
     );
     msg.ack().await.expect("ack");
+}
+
+/// A requeue appends a new entry, which the server counts from one. The copy carries the
+/// deliveries made so far, so a delivery of it reports them beside the server's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_requeued_copy_keeps_the_deliveries_made_so_far() {
+    let broker = connected().await;
+    let mut fresh = broker
+        .subscribe(
+            RedisStream::new("retried")
+                .group("workers")
+                .consumer("fresh"),
+        )
+        .await
+        .expect("subscribe fresh");
+    let mut reclaim = broker
+        .subscribe(
+            RedisStream::reclaim("retried", Duration::from_millis(20))
+                .group("workers")
+                .consumer("rescuer")
+                .block(Duration::from_millis(20)),
+        )
+        .await
+        .expect("subscribe reclaim");
+    let mut fresh = Box::pin(fresh.stream());
+    let mut reclaim = Box::pin(reclaim.stream());
+    broker
+        .publisher()
+        .publish(OutgoingMessage::new("retried", b"poison"), None)
+        .await
+        .expect("publish");
+
+    // Stranded twice, then requeued on the third delivery.
+    drop(next_message(&mut fresh).await);
+    drop(next_message(&mut reclaim).await);
+    let third: RedisMessage = next_message(&mut reclaim).await;
+    assert_eq!(third.redelivery_count(), Some(3));
+    third.nack(true).await.expect("requeue");
+
+    let copy: RedisMessage = next_message(&mut fresh).await;
+    assert_eq!(copy.headers().get_str(RETRY_COUNT_HEADER), Some("3"));
+    assert_eq!(
+        copy.redelivery_count(),
+        None,
+        "the fresh tail leaves the count to the header"
+    );
+    drop(copy);
+    let claimed: RedisMessage = next_message(&mut reclaim).await;
+    assert_eq!(claimed.redelivery_count(), Some(5));
+    claimed.ack().await.expect("ack");
+}
+
+/// A custom envelope that carries every header but the retry count.
+#[derive(Debug, Clone, Copy)]
+struct NoCount;
+
+impl Envelope for NoCount {
+    const CONTENT_TYPE: &'static str = "application/octet-stream";
+
+    fn locate(&self, _value: &[u8]) -> Location {
+        Location::Bare
+    }
+
+    fn headers(&self, _value: &[u8]) -> Option<HeaderMap> {
+        Some(HeaderMap::new())
+    }
+
+    fn seal(
+        &self,
+        payload: &[u8],
+        headers: &HeaderMap,
+        value: &mut Vec<u8>,
+    ) -> Result<(), SealError> {
+        if headers.get(RETRY_COUNT_HEADER).is_some() {
+            return Err(SealError::HeaderNotCarried {
+                header: RETRY_COUNT_HEADER.to_owned(),
+            });
+        }
+        value.extend_from_slice(payload);
+        Ok(())
+    }
+}
+
+/// An envelope with no room for the retry count still requeues the entry it claimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_requeue_an_envelope_cannot_count_still_happens() {
+    let broker = RedisBroker::standalone(URL)
+        .envelope(NoCount)
+        .connect_in_process()
+        .await
+        .expect("connect in process");
+    let mut fresh = broker
+        .subscribe(RedisStream::new("uncounted").group("workers"))
+        .await
+        .expect("subscribe fresh");
+    let mut reclaim = broker
+        .subscribe(
+            RedisStream::reclaim("uncounted", Duration::from_millis(20))
+                .group("workers")
+                .consumer("rescuer")
+                .block(Duration::from_millis(20)),
+        )
+        .await
+        .expect("subscribe reclaim");
+    let mut fresh = Box::pin(fresh.stream());
+    let mut reclaim = Box::pin(reclaim.stream());
+    broker
+        .publisher()
+        .publish(OutgoingMessage::new("uncounted", b"x"), None)
+        .await
+        .expect("publish");
+
+    drop(next_message::<_, RedisMessage<NoCount>>(&mut fresh).await);
+    let claimed: RedisMessage<NoCount> = next_message(&mut reclaim).await;
+    claimed.nack(true).await.expect("requeue");
+
+    assert_eq!(next_payload(&mut fresh).await, b"x");
+}
+
+/// `NoOp` has no room for a header, so a requeue through it copies the entry as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_requeue_through_noop_copies_the_payload() {
+    let broker = RedisBroker::standalone(URL)
+        .envelope(NoOp)
+        .connect_in_process()
+        .await
+        .expect("connect in process");
+    let mut fresh = broker
+        .subscribe(RedisStream::new("bare").group("workers"))
+        .await
+        .expect("subscribe");
+    let mut fresh = Box::pin(fresh.stream());
+    broker
+        .publisher()
+        .publish(OutgoingMessage::new("bare", b"x"), None)
+        .await
+        .expect("publish");
+
+    let first: RedisMessage<NoOp> = next_message(&mut fresh).await;
+    first.nack(true).await.expect("requeue");
+    assert_eq!(next_payload(&mut fresh).await, b"x");
 }
 
 /// A list keeps what nobody popped, and hands each element to one consumer.

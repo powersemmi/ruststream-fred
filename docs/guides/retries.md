@@ -114,7 +114,7 @@ A cap without a destination rejects the delivery at the cap, and a destination w
 A dropped refund settles and goes nowhere; `refunds.dlq` holds only the refunds that ran out of attempts.
 
 The cap reads one count, and where it comes from depends on the subscription.
-A claiming subscription reads the [delivery count](../components/acknowledgement/counts.md) Redis keeps for the entry.
+A claiming subscription reads the [delivery count](../components/acknowledgement/counts.md) Redis keeps for the entry, plus the deliveries a delayed copy of it carries.
 That count includes the deliveries of a worker that stopped, so a refund that crashed a worker counts against the cap too.
 Every other subscription reads the retry-count header on the copies the runtime publishes, and the delay set raises it on every round as well.
 
