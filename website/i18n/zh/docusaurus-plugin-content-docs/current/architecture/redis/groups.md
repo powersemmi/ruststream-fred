@@ -37,6 +37,6 @@ export const words = {
 
 消费者死掉后，它的条目留在列表里。条目空闲超过给定时间后，有两条命令可以把它交给另一个消费者。`XAUTOCLAIM` 扫描列表，找出这样的条目并转移它们。[`RedisStream::reclaim`](api:ruststream_fred::stream::RedisStream::reclaim) 按这种方式读取，并向 `XPENDING` 查询认领到的条目的投递次数。在 Redis 8.4 及更高版本上，`XREADGROUP` 接受 `CLAIM` 选项：一次调用先返回空闲条目，再返回新条目，每个条目都带有空闲时间和投递次数。[`RedisStream::claiming`](api:ruststream_fred::stream::RedisStream::claiming) 按这种方式读取，认领式订阅在较旧的服务器上拒绝启动。
 
-`XGROUP SETID` 移动游标。本 crate 的 [`RedisGroupSeeker`](api:ruststream_fred::RedisGroupSeeker) 使用这条命令，因此一次 seek 重新定位的是整个组，而不是单个消费者。按旧游标选出的读取结果会被丢弃，下一次读取从新游标开始。
+`XGROUP SETID` 移动游标。本 crate 的 [`RedisGroupSeeker`](api:ruststream_fred::RedisGroupSeeker) 使用这条命令，因此一次 seek 重新定位的是整个组，而不是单个消费者。seek 开始时已经读到但尚未投递的条目会被丢弃，seek 期间正在进行的读取会投递位于新位置之后的条目，下一次读取从新位置开始。
 
 这些命令都是 Redis 自己的：[XREADGROUP](https://redis.io/docs/latest/commands/xreadgroup/)、[XACK](https://redis.io/docs/latest/commands/xack/)、[XAUTOCLAIM](https://redis.io/docs/latest/commands/xautoclaim/) 和 [XGROUP SETID](https://redis.io/docs/latest/commands/xgroup-setid/)。

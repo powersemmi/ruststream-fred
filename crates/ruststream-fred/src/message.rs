@@ -380,8 +380,6 @@ async fn xack(handle: &AckHandle) -> Result<(), AckError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU64;
-
     use super::*;
     use crate::connection::Connection;
     use crate::context::keys::{ConsumerGroup, EntryId as EntryIdKey, Position, SeekHandle};
@@ -403,7 +401,7 @@ mod tests {
             Connection::new(pool.clone()),
             "orders",
             "workers",
-            Arc::new(AtomicU64::new(0)),
+            Arc::default(),
         ));
         RedisMessage::new(
             pool,

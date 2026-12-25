@@ -7,6 +7,7 @@
 //! `RUSTSTREAM_REQUIRE_LIVE`, and under that flag every skip becomes a failure naming the
 //! variable it wanted.
 
+pub(crate) mod acl;
 pub(crate) mod cluster;
 pub(crate) mod log;
 pub(crate) mod proxy;

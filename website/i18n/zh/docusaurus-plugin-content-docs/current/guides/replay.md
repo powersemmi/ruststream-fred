@@ -92,8 +92,9 @@ import TabItem from '@theme/TabItem';
 
 某个生产者误向 `alerts` 流灌入大量提醒，运维人员趁提醒仍在涌入时向流中追加一个停止标记。
 `notify` 读到标记后，把组移到末尾，所以流中位于标记之后的提醒永远不会发出。
-seek 一返回就生效。
-旧游标已经选中的条目会被丢弃而不投递，阻塞在 `XREADGROUP` 中的订阅会在一个 `block` 间隔内按新游标读取。
+`seek` 在 Redis 移动游标之后返回，阻塞在 `XREADGROUP` 中的订阅会在一个 `block` 间隔内按新游标读取。
+seek 开始时已经读到但尚未投递的条目会被丢弃。
+seek 期间正在进行的读取会投递位于新位置之后的条目，所以向后 seek 时，这些条目可能被投递两次，并且排在重放的条目之前。
 
 批处理器在自己的批上下文上用 `ctx.context(keys::SeekHandle)` 读取同一个句柄。
 
@@ -108,7 +109,7 @@ seek 到那里，会再次投递同一个条目，然后按流的顺序投递它
 
 seek 只移动游标，不做别的。
 
-- 已投递但未确认的条目留在组的待处理条目列表中，[回收](../components/streams/reclaim.md)订阅或[认领](../components/streams/claiming.md)订阅仍然能找到它。
+- 已投递但未确认的条目留在组的待处理条目列表中，[回收](../components/streams/reclaim.md)订阅或[认领](../components/streams/claiming.md)订阅仍然能找到它。已经读到、又被向前 seek 跳过的条目也是如此：`new` 订阅不会再取它们。
 - 在[延迟](../components/acknowledgement/delayed-retry.md)集合中等待的副本，到期时照常追加，不管组在哪里读取。
 - 认领订阅或回收订阅为延迟而[扣住](../components/acknowledgement/retry-after.md#a-held-entry)的条目，到期之前一直保持待处理。
 - 重放的条目会作为一次新的投递读取，Redis 从 1 开始重新计算它的投递次数。认领订阅和回收订阅从重放时起计算上限，框架自己的重试次数不变。

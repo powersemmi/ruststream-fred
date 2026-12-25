@@ -28,6 +28,41 @@ struct Links {
     stalled_scripts: watch::Sender<bool>,
     /// How many scripts clients sent through.
     scripts: Arc<AtomicUsize>,
+    /// The command whose replies wait in the proxy, if any.
+    held_replies: watch::Sender<Option<&'static str>>,
+}
+
+/// What a connection sent last, which is what a reply on it answers.
+type Request = Arc<Mutex<Vec<u8>>>;
+
+/// What a direction notes or waits for besides the stalls.
+enum Direction {
+    Requests(Request),
+    Replies(Request, watch::Receiver<Option<&'static str>>),
+}
+
+impl Direction {
+    /// Notes a request, or holds a reply to a held command.
+    async fn pass(&mut self, chunk: &[u8]) -> bool {
+        match self {
+            Self::Requests(last) => {
+                chunk.clone_into(&mut last.lock().expect("last request"));
+                true
+            }
+            Self::Replies(last, held) => held
+                .wait_for(|held| {
+                    held.is_none_or(|command| {
+                        !last
+                            .lock()
+                            .expect("last request")
+                            .windows(command.len())
+                            .any(|word| word == command.as_bytes())
+                    })
+                })
+                .await
+                .is_ok(),
+        }
+    }
 }
 
 /// Forwards one direction, holding what arrives while the proxy is stalled.
@@ -37,6 +72,7 @@ async fn pipe(
     mut stalled: watch::Receiver<bool>,
     mut stalled_scripts: watch::Receiver<bool>,
     scripts: Arc<AtomicUsize>,
+    mut direction: Direction,
 ) {
     let mut buffer = [0; 4096];
     while let Ok(read @ 1..) = from.read(&mut buffer).await {
@@ -45,7 +81,8 @@ async fn pipe(
             .filter(|word| word == b"EVALSHA\r\n")
             .count();
         scripts.fetch_add(sent, Ordering::SeqCst);
-        if (sent > 0 && stalled_scripts.wait_for(|stalled| !stalled).await.is_err())
+        if !direction.pass(&buffer[..read]).await
+            || (sent > 0 && stalled_scripts.wait_for(|stalled| !stalled).await.is_err())
             || stalled.wait_for(|stalled| !stalled).await.is_err()
             || to.write_all(&buffer[..read]).await.is_err()
         {
@@ -74,13 +111,17 @@ impl Proxy {
                 let stalled = accepted.stalled.subscribe();
                 let stalled_scripts = accepted.stalled_scripts.subscribe();
                 let scripts = Arc::clone(&accepted.scripts);
+                let last = Request::default();
+                let held = accepted.held_replies.subscribe();
+                let requests = Direction::Requests(Arc::clone(&last));
+                let replies = Direction::Replies(last, held);
                 let link = tokio::spawn(async move {
                     let server = TcpStream::connect(upstream).await.expect("upstream");
                     let (client_in, client_out) = client.into_split();
                     let (server_in, server_out) = server.into_split();
                     tokio::select! {
-                        () = pipe(client_in, server_out, stalled.clone(), stalled_scripts.clone(), scripts) => {}
-                        () = pipe(server_in, client_out, stalled, stalled_scripts, Arc::default()) => {}
+                        () = pipe(client_in, server_out, stalled.clone(), stalled_scripts.clone(), scripts, requests) => {}
+                        () = pipe(server_in, client_out, stalled, stalled_scripts, Arc::default(), replies) => {}
                     }
                 });
                 accepted
@@ -115,6 +156,12 @@ impl Proxy {
     /// Holds back the scripts on their way, or lets them through again.
     pub(crate) fn stall_scripts(&self, stalled: bool) {
         self.links.stalled_scripts.send_replace(stalled);
+    }
+
+    /// Holds back the replies of every connection whose last request names `command`, or lets
+    /// them through again. The request itself reaches the server, which answers it.
+    pub(crate) fn hold_replies(&self, command: Option<&'static str>) {
+        self.links.held_replies.send_replace(command);
     }
 
     /// Closes the connection accepted `nth`, counted from zero, and every new one from now on.

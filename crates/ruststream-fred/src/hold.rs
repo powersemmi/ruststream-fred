@@ -72,7 +72,7 @@ pub(crate) const UNHELD: &str = "the delay rounds up to min_idle on a claiming s
 
 /// Whether the server turned a command down for want of a right, which a repeat cannot change.
 /// A script's own refusal is worded apart from a command's, and differently before 7.0.
-fn refused_for_rights(err: &FredError) -> bool {
+pub(crate) fn refused_for_rights(err: &FredError) -> bool {
     [
         "NOPERM",
         "ACL failure",
