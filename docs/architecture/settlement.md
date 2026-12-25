@@ -7,11 +7,11 @@ description: "What ack, retry, drop and retry_after become on a Redis stream, a 
 import {Diagram} from '@site/src/components/Diagrams';
 
 export const table = {
-  "title": "The commands each outcome sends, per form: a stream, a claiming stream, a reliable list, and the forms with no acknowledgement",
+  "title": "The commands each outcome sends, per form: a stream read fresh, a claiming or reclaiming stream, a reliable list, and the forms with no acknowledgement",
   "text": "The diagram as text",
   "outcome": "Outcome",
-  "stream": "Stream",
-  "claiming": "Claiming",
+  "stream": "New",
+  "claiming": "Claims",
   "reliable": "Reliable",
   "none": "No ack",
   "ack": "ack",
@@ -32,11 +32,11 @@ export const table = {
 };
 
 export const delays = {
-  "title": "The three ways a stream subscription serves retry_after: a copy in the process, a copy in a Redis sorted set, or the entry left pending",
+  "title": "The three ways a stream subscription serves retry_after: a copy in the process, a copy in a Redis sorted set, or the entry held pending",
   "text": "The diagram as text",
   "copyLane": "Runtime copy",
   "zsetLane": "Delay queue",
-  "claimingLane": "Claiming",
+  "claimingLane": "Claiming, reclaim",
   "outcome": "retry_after(delay) on a stream entry",
   "copyAck": ["XACK the", "original"],
   "held": ["Copy held in", "the process:", "lost on a crash"],
@@ -44,11 +44,11 @@ export const delays = {
   "zadd": ["ZADD the copy,", "then XACK"],
   "zset": ["In Redis,", "scored by its", "due time"],
   "sweep": ["A read sweeps", "it: XADD back", "to the stream"],
-  "pending": ["Stays in", "the pending", "entries list"],
-  "claimed": ["Claimed back", "after", "min_idle"],
+  "pending": ["Held in", "the pending", "entries list"],
+  "claimed": ["Read again", "when the", "delay is up"],
   "timer": "delay",
   "due": "due",
-  "idle": "idle"
+  "idle": "delay"
 };
 
 # Settlement
@@ -65,12 +65,14 @@ simple list and Pub/Sub have nothing to acknowledge, and settling there answers
 `AckError::Unsupported`. The settle commands go out on the pool, not on the subscription's read
 client.
 
-A retry on a stream appends a copy of the entry to the same stream, then acknowledges the
-original. A crash between the two leaves a duplicate, not a loss. A
-[claiming](api:ruststream_fred::stream::RedisStream::claiming) subscription retries through the
-pending entries list instead. It appends and acknowledges nothing, and its next read claims the
-entry back once it has been idle for `min_idle`, under the same id, with a delivery count one
-higher. A reliable list pushes the entry back to its queue before it removes it from the
+A retry on a [new](api:ruststream_fred::stream::RedisStream::new) stream subscription appends a
+copy of the entry to the same stream, then acknowledges the original. A crash between the two
+leaves a duplicate, not a loss. A
+[claiming](api:ruststream_fred::stream::RedisStream::claiming) or
+[reclaim](api:ruststream_fred::stream::RedisStream::reclaim) subscription retries through the
+pending entries list instead. It appends and acknowledges nothing, and its read claims the entry
+back under the same id, with a delivery count one higher: a claiming one once the entry has been
+idle for `min_idle`, a reclaim one at once. A reliable list pushes the entry back to its queue before it removes it from the
 processing list.
 
 ## Retries with a delay
@@ -78,8 +80,8 @@ processing list.
 <Diagram name="delay" words={delays} />
 
 Redis has no per-entry delay, so a stream subscription serves
-[`retry_after`](api:ruststream::runtime::HandlerOutcome::retry_after) in one of three ways. By
-default the runtime acknowledges the original and holds a copy, which it publishes back to the
+[`retry_after`](api:ruststream::runtime::HandlerOutcome::retry_after) in one of three ways. On a
+new subscription the runtime by default acknowledges the original and holds a copy, which it publishes back to the
 stream when the delay is up. The copy's retry count is one higher. A crash before the timer fires
 loses it.
 
@@ -90,8 +92,10 @@ sorted set, scored by its due time, and then the original is acknowledged. Each 
 the copies that are due back onto the stream with `XADD`, at most 128 per read, so a delay is honoured to within one `block` interval. The scores are
 wall-clock milliseconds, so the clocks of the services that share a queue should agree.
 
-A claiming subscription leaves the entry pending, and its next read claims it back once
-`min_idle` has passed. A delay shorter than `min_idle` waits `min_idle`.
+A claiming or reclaiming subscription
+[holds the entry pending](../components/acknowledgement/retry-after.md#a-held-entry) until the
+delay has passed, shorter or longer than `min_idle`, and makes no copy. A crash or a shutdown
+during the delay brings the entry back after `min_idle`.
 
 A list and a Pub/Sub subscription take the runtime's copy, which goes back to the list or the
 channel. A pattern subscription names the destination of its copies at its mount site.

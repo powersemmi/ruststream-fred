@@ -18,7 +18,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{Stream, StreamExt};
 use ruststream::testing::InProcess;
@@ -156,6 +156,37 @@ async fn a_claiming_subscription_opened_on_another_runtime_claims_what_comes_due
     assert_eq!(claimed.payload(), b"entry");
     claimed.ack().await.expect("ack");
     drop((first, second));
+    let broker = Arc::into_inner(broker).expect("the opener let go of the broker");
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// A delay longer than `min_idle` is kept by renewals, which outlive the runtime the subscription
+/// was opened from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claiming_subscription_opened_on_another_runtime_holds_a_retry() {
+    const DELAY: Duration = Duration::from_secs(1);
+    let broker = Arc::new(in_process().await);
+    let key = unique("hold");
+    let opener = Arc::clone(&broker);
+    let def = RedisStream::claiming(key.as_str(), MIN_IDLE).group("workers");
+    let mut subscriber =
+        on_foreign_runtime(async move || opener.subscribe(def).await.expect("subscribe")).await;
+    publish_entries(&broker, &key, 1).await;
+    {
+        let mut stream = pin!(subscriber.stream());
+        let first = next(&mut stream).await;
+        let asked = Instant::now();
+        first.nack_after(DELAY).await.expect("held");
+        let again = next(&mut stream).await;
+        let waited = asked.elapsed();
+        // The due time is kept to the millisecond of the server's clock.
+        assert!(
+            waited + Duration::from_millis(50) >= DELAY,
+            "came back after {waited:?}"
+        );
+        again.ack().await.expect("ack");
+    }
+    drop(subscriber);
     let broker = Arc::into_inner(broker).expect("the opener let go of the broker");
     broker.shutdown().await.expect("shutdown");
 }

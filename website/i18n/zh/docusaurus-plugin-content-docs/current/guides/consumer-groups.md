@@ -47,6 +47,7 @@ Redis 流要通过消费者组读取。
 
 这个订阅上的 `retry` 不追加副本。
 条目以原有的 id 保持待处理，空闲满 `min_idle` 后，下一次读取会认领它。
+而 `retry_after` 会按它自己的延迟[扣住它](../components/acknowledgement/retry-after.md#a-held-entry)。
 `post_payment` 用这一点处理正在迁移的账户：付款在待处理列表中等待，每 30 秒回来一次。
 
 被认领的条目带有 [`DELIVERY_COUNT_HEADER`](../components/acknowledgement/counts.md)：这次之前的投递次数，新条目为零。
@@ -135,6 +136,7 @@ Redis 没有分区，所以键放在 [`PARTITION_KEY_HEADER`](api:ruststream_fre
 [`RedisStream::new`](../components/streams/index.md) 读取新条目。
 [`RedisStream::reclaim`](../components/streams/reclaim.md) 用 `XAUTOCLAIM` 只读取待处理至少 `min_idle` 的条目，从而回收停止的工作者持有的条目。
 回收的投递会把自己计入 `DELIVERY_COUNT_HEADER`，所以第一次恢复报告的值至少为 1。
+在这种订阅上，重试同样让条目保持待处理：`retry` 让它立即回到恢复订阅，`retry_after` 让它在延迟之后回来。
 
 在 `new` 订阅上，`retry` 向流追加一份条目的副本，并确认原条目。
 副本立即回来，排在期间添加的条目之后。

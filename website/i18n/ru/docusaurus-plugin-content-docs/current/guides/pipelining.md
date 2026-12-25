@@ -45,7 +45,7 @@ import TabItem from '@theme/TabItem';
 | --- | --- | --- |
 | `ack` | отправляются до завершения | `XACK` |
 | `drop` | отбрасываются | `XACK` |
-| `retry`, `retry_after` | отбрасываются | копия для переобработки, затем `XACK` |
+| `retry`, `retry_after` | отбрасываются | копия для переобработки, затем `XACK`; на `claiming` и `reclaim` запись [остаётся неподтверждённой](../components/acknowledgement/index.md#retries-by-subscription) |
 | не завершена | отбрасываются | нет: запись остаётся неподтверждённой |
 
 `accept` ставит в очередь по одной команде добавления на позицию.

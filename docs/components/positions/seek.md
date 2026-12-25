@@ -20,7 +20,8 @@ A read blocked in `XREADGROUP` sees the move within one [`block`](../subscriptio
 The group's cursor is exclusive, so that position holds the id one below the entry's, and the crate computes it.
 A seek leaves three things alone.
 Entries delivered and not yet acknowledged stay in the pending entries list, where a [`reclaim`](../streams/reclaim.md) subscription can take them.
-Copies waiting in a delay queue are appended when they fall due, wherever the group reads.
+Copies waiting in a delay queue are appended when they fall due, wherever the group reads, and [held entries](../acknowledgement/retry-after.md#a-held-entry) stay pending until theirs.
+A seek back to before a held entry makes it part of the replay: a subscription that reads new entries gets it at once, as a new delivery, and the delay ends there.
 A replayed entry is delivered as a new one: Redis starts its delivery count in the pending entries list over at one.
 So a cap that reads that count, on a [`claiming`](../streams/claiming.md) or a `reclaim` subscription, counts from the replay, and the retry-count header the entry carries stays as it was.
 Seeking is a stream's: a list and a Pub/Sub channel hand each value out once and keep no read position.

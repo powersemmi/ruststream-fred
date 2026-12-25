@@ -18,6 +18,7 @@ use ruststream::{AckError, Seeker};
 
 use crate::connection::{Connection, pick};
 use crate::error::RedisError;
+use crate::hold::Hold;
 use crate::redirect;
 
 /// A Redis Streams entry id: the `<milliseconds>-<sequence>` pair the server assigns to every
@@ -285,7 +286,8 @@ impl RedisGroupPosition {
 /// * It does not cancel delayed retries. Copies already scheduled in a
 ///   [`DelayedRetry::DurableZset`](crate::DelayedRetry::DurableZset) queue are keyed by their due
 ///   time, not by the cursor, so they are appended to the stream when they fall due regardless of
-///   where the group is reading.
+///   where the group is reading. An entry a claiming or reclaiming subscription holds for a delay
+///   stays pending until it falls due.
 /// * It does not carry the native delivery count over. A replayed entry is read as a new
 ///   delivery, and Redis counts it from one again, so a `max_attempts` declaration at the mount
 ///   site that reads this count caps from the replay on; the framework retry-count header only
@@ -371,6 +373,9 @@ pub struct RedisGroupSeeker {
     /// Shared with the subscription: bumped on every seek so entries selected under the old
     /// cursor are recognised as stale and dropped instead of delivered.
     generation: Arc<AtomicU64>,
+    /// The held entries of a claiming subscription. It lives here so that a delivery reaches it
+    /// through the handle it carries anyway.
+    hold: Option<Arc<Hold>>,
 }
 
 impl std::fmt::Debug for RedisGroupSeeker {
@@ -395,7 +400,17 @@ impl RedisGroupSeeker {
             key: key.into(),
             group: group.into(),
             generation,
+            hold: None,
         }
+    }
+
+    pub(crate) fn with_hold(mut self, hold: Option<Arc<Hold>>) -> Self {
+        self.hold = hold;
+        self
+    }
+
+    pub(crate) fn hold(&self) -> Option<&Arc<Hold>> {
+        self.hold.as_ref().filter(|hold| !hold.refused())
     }
 
     /// The connection pool this handle issues its commands on.

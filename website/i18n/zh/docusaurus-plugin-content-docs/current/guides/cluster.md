@@ -125,6 +125,7 @@ import TabItem from '@theme/TabItem';
 
 向迁移中的槽发布可能失败，从该槽的读取会暂停（每次最长 5 秒），直到迁移完成。
 确认被拒绝的条目，会由 [`claiming`](../components/streams/claiming.md) 或 [`reclaim`](../components/streams/reclaim.md) 订阅再次收到，列表则由[恢复集合](../components/lists/recovery.md)送回。
+[为延迟而持有](../components/acknowledgement/retry-after.md#a-held-entry)的条目可能提前返回：只要它空闲达到 `min_idle`。
 分片 Pub/Sub 订阅会跟随其频道的槽：最多约 5 秒内发布的消息会丢失，任何消息都不会收到两次。
 其他槽照常工作。
 

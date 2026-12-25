@@ -2,7 +2,7 @@ import type {Box, Lane, Link} from './flow';
 import {lines, word, type Words} from './words';
 
 export const OUTCOMES = ['ack', 'retry', 'drop'] as const;
-// A stream read fresh or reclaimed, a claiming stream, a reliable list, and the forms that
+// A stream read fresh, a claiming or reclaiming stream, a reliable list, and the forms that
 // settle nothing: a simple list and Pub/Sub.
 export const FORMS = ['stream', 'claiming', 'reliable', 'none'] as const;
 

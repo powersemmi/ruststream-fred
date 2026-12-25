@@ -285,21 +285,20 @@ struct ImpatientOrder {
     id: u64,
 }
 
-/// Asks for a two-second delay on every delivery. The pending entries list is the only timer this
-/// mode has, so what the subscription can honour is its own `min_idle`.
+/// Asks for a two-second delay on every delivery.
 #[subscriber(RedisStream::claiming("impatient", MIN_IDLE).group("workers"))]
 async fn handle_impatient(order: &ImpatientOrder) -> HandlerOutcome {
     let _ = order;
     HandlerOutcome::retry_after(SHORT_DELAY)
 }
 
-/// Shorter than `MIN_IDLE`, which is what makes the rounding visible.
+/// Shorter than `MIN_IDLE`.
 const SHORT_DELAY: Duration = Duration::from_secs(2);
 
-/// A delayed retry on this mode is Redis's own: the entry stays pending and comes back on
-/// `min_idle`, so a shorter delay rounds up to it and nothing is published to the stream.
+/// A delay shorter than `min_idle` is kept: the entry stays pending and falls due when the handler
+/// asked, and nothing is published to the stream.
 #[tokio::test(start_paused = true)]
-async fn a_delay_shorter_than_min_idle_rounds_up_to_it() {
+async fn a_delay_shorter_than_min_idle_is_honoured() {
     let tb = start().await;
 
     tb.broker::<RedisBroker>()
@@ -307,17 +306,12 @@ async fn a_delay_shorter_than_min_idle_rounds_up_to_it() {
         .publish()
         .await
         .expect("publish");
-    tb.broker::<RedisBroker>()
-        .subscriber("impatient")
-        .assert_called_once();
-
-    // The delay the handler asked for has passed, the threshold the mode works to has not.
-    tb.advance(SHORT_DELAY).await.expect("advance");
+    tb.advance(SHORT_DELAY / 2).await.expect("advance");
     tb.broker::<RedisBroker>()
         .subscriber("impatient")
         .assert_called(1);
 
-    tb.advance(MIN_IDLE).await.expect("advance");
+    tb.advance(SHORT_DELAY / 2).await.expect("advance");
     tb.broker::<RedisBroker>()
         .subscriber("impatient")
         .assert_called(2);

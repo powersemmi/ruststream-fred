@@ -9,7 +9,7 @@ describe('settlement per form', () => {
     }
   });
 
-  it('retries a stream entry with a copy, and a claiming one by leaving it pending', () => {
+  it('retries a stream entry with a copy, and a claimed one by leaving it pending', () => {
     expect(CELLS.retry.stream).toBe('copy');
     expect(CELLS.retry.claiming).toBe('pending');
     expect(CELLS.retry.reliable).toBe('copy');

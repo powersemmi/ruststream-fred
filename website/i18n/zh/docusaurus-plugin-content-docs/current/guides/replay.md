@@ -101,7 +101,7 @@ seek 一返回就生效。
 
 投递知道自己的位置：[`Ctx<keys::Position>`](../components/positions/seek.md) 是重新投递它的游标。
 seek 到那里，会再次投递同一个条目，然后按流的顺序投递它之后的条目。
-需要在临时故障时保持顺序的处理器，可以 seek 到那里，而不是返回 `retry`，因为在流上 `retry` 会在末尾追加一份副本。
+需要在临时故障时保持顺序的处理器，可以 seek 到那里，而不是返回 `retry`，因为在 `new` 流订阅上，`retry` 会在末尾追加一份副本。
 [`Ctx<keys::EntryId>`](../components/positions/entry-id.md) 是条目自己的 id，`RedisGroupPosition::after(id)` 用保存在别处的 id 构建一个位置。
 
 ## seek 不影响的东西 {/* #what-a-seek-leaves-alone */}
@@ -110,7 +110,8 @@ seek 只移动游标，不做别的。
 
 - 已投递但未确认的条目留在组的待处理条目列表中，[回收](../components/streams/reclaim.md)订阅或[认领](../components/streams/claiming.md)订阅仍然能找到它。
 - 在[延迟](../components/acknowledgement/delayed-retry.md)集合中等待的副本，到期时照常追加，不管组在哪里读取。
-- 重放的条目会作为一次新的投递读取，Redis 从 1 开始重新计算它的投递次数。认领订阅从重放时起计算上限，框架自己的重试次数不变。
+- 认领订阅或回收订阅为延迟而[扣住](../components/acknowledgement/retry-after.md#a-held-entry)的条目，到期之前一直保持待处理。
+- 重放的条目会作为一次新的投递读取，Redis 从 1 开始重新计算它的投递次数。认领订阅和回收订阅从重放时起计算上限，框架自己的重试次数不变。
 
 ## 保留 {/* #retention */}
 

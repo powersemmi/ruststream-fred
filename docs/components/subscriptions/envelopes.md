@@ -51,7 +51,8 @@ Two subscriptions that read one name through different envelopes stop the servic
 `NoOp` has no room for headers, so a delivery read through it carries none of the message's.
 The headers a stream read itself reports, the delivery count and the idle time of a claiming read, stay.
 A publish through it that carries a header fails, and the error names the header and the destination.
-A retry copy the runtime publishes carries its retry count in a header, so a retry through `NoOp` fails the same way.
+A retry copy the runtime publishes carries its retry count in a header, so a retry that makes one fails the same way through `NoOp`.
+A [`claiming`](../streams/claiming.md) or [`reclaim`](../streams/reclaim.md) subscription makes none: it [holds the entry](../acknowledgement/retry-after.md#a-held-entry).
 
 ## Example
 

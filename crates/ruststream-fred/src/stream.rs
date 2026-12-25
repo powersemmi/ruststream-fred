@@ -185,12 +185,13 @@ impl ReadMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequeueMode {
     /// Append a copy to the stream and ack the original. The retry is immediate, and the copy is
-    /// a new entry whose delivery count starts over.
+    /// a new entry whose delivery count starts over. A reclaiming subscription that holds its
+    /// retries takes this path only where the hold is refused.
     Republish,
     /// Leave the entry in the pending entries list. The subscription's own next read claims it
     /// back once it has been idle `min_idle`, with the server's delivery count one higher, which
-    /// is how a claiming subscription retries without duplicating the entry - and what makes a
-    /// delayed retry native there, at that granularity.
+    /// is how a claiming subscription retries without duplicating the entry. A delayed retry holds
+    /// the entry until it is due.
     LeavePending { min_idle: Duration },
 }
 
@@ -319,6 +320,12 @@ impl RedisStream {
     /// `min_idle` has no default and must exceed the longest legitimate handler runtime: set it too
     /// low and a healthy consumer's in-flight message gets reclaimed and processed twice.
     ///
+    /// A retry appends nothing: the entry stays pending with the server's delivery count.
+    /// `retry()` brings it back to this subscription at once, and `retry_after(delay)` once the
+    /// delay has passed. A crash or a shutdown during the delay brings it back after `min_idle`.
+    /// A user who may not run the renewal holds nothing: a retry is then a copy whose count starts
+    /// over, and the start logs a warning.
+    ///
     /// # Examples
     ///
     /// ```
@@ -388,9 +395,11 @@ impl RedisStream {
     /// This is Redis's own redelivery, so this mode is the one that settles a retry natively.
     /// `retry()` leaves the entry in the pending entries list rather than appending a copy, so the
     /// next read brings it back under its own id with the count one higher, no sooner than
-    /// `min_idle` from now. `retry_after(delay)` takes the same path and the entry comes back
-    /// after `min_idle`, so a delay shorter than that rounds up to it; name a
-    /// [`delayed_retry`](Self::delayed_retry) queue to have the delay honoured exactly instead.
+    /// `min_idle` from now. `retry_after(delay)` keeps the entry pending too and renews its idle
+    /// time until the delay has passed, shorter or longer than `min_idle`. A crash or a shutdown
+    /// during the delay brings the entry back after `min_idle`, as one more delivery. A user who
+    /// may not run the renewal holds nothing: the delay then rounds up to `min_idle`, and the
+    /// start logs a warning.
     /// The delivery reports its count to the runtime, which is what a `max_attempts` declaration
     /// at the mount site caps.
     ///
@@ -562,6 +571,10 @@ impl<Env> RedisStream<Env> {
 
     /// Opts this subscription into durable, crash-safe delayed retry backed by a ZSET delay queue.
     ///
+    /// For a [`new`](Self::new) subscription. A [`claiming`](Self::claiming) or
+    /// [`reclaim`](Self::reclaim) one holds the entry pending instead: the step has no effect there,
+    /// the start logs a warning, and the step goes away in 0.9.
+    ///
     /// Off by default: without it, `retry_after(delay)` / `nack_after(delay)` degrade to the
     /// runtime's broker-agnostic deferred re-publish, which the mount site binds with `out_retry`
     /// and which is at-most-once over the delay window. With it, a delayed delivery is `ZADD`ed to
@@ -690,8 +703,8 @@ where
 /// The stream key, in every read mode: an `XADD` there is read by the consumer group this
 /// subscription belongs to.
 ///
-/// Under [`reclaim`](RedisStream::reclaim) the copy is read by the group's tail reader rather
-/// than by this subscription, which only ever takes entries already pending on another consumer.
+/// A [`reclaim`](RedisStream::reclaim) subscription makes a copy only where it cannot hold the
+/// entry. That copy is read by the group's tail reader rather than by this subscription, which only ever takes entries already pending on another consumer.
 /// That is the topology the mode is written for - a `reclaim` subscriber runs beside a
 /// [`new`](RedisStream::new) one on the same group - so the copy reaches the handler either way.
 impl<BrokerEnv, Env> RedeliveryAddressed<ConnectedRedisBroker<BrokerEnv>> for RedisStream<Env>

@@ -95,8 +95,8 @@ A price change matters only to the instances running now, which refresh their ca
 | Kept while nobody reads | until trimmed | until popped | no |
 | Who receives a message | one consumer in every group | one consumer | every connected subscriber |
 | `ack` | `XACK` | reliable: `LREM` off the processing list; simple: nothing | nothing |
-| `retry` | a copy appended to the stream | reliable: back to the list; simple: lost | lost |
-| `retry_after` | a copy after the delay | a copy after the delay | a copy after the delay |
+| `retry` | a copy appended to the stream; `claiming` and `reclaim` keep the entry | reliable: back to the list; simple: lost | lost |
+| `retry_after` | a copy after the delay; `claiming` and `reclaim` keep the entry | a copy after the delay | a copy after the delay |
 | A batch | one read of up to `n` entries | assembled by the client | assembled by the client |
 | Replay | a seek of the group | none | none |
 

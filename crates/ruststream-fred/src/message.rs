@@ -53,13 +53,14 @@ struct AckHandle {
 
 /// A Redis Streams delivery, read from a consumer group via `XREADGROUP` or `XAUTOCLAIM`.
 ///
-/// Settlement follows the republish-retry model: `ack` is `XACK`; a retry re-appends a copy of the
-/// entry to the same stream and then acks the original (at-least-once, so a duplicate is possible
-/// if the process crashes between the two); a drop acks the original.
+/// `ack` and a drop are `XACK`. On a [`new`](crate::RedisStream::new) subscription a retry
+/// re-appends a copy of the entry to the same stream and then acks the original (at-least-once, so
+/// a duplicate is possible if the process crashes between the two).
 ///
-/// On a [`claiming`](crate::RedisStream::claiming) subscription the retry is the read mode's own:
-/// the entry stays in the pending entries list, and the subscription's next read claims it back
-/// with the server's delivery count one higher, which is the count this delivery reports.
+/// On a [`claiming`](crate::RedisStream::claiming) or [`reclaim`](crate::RedisStream::reclaim)
+/// subscription a retry makes no copy: the entry stays in the pending entries list, and the
+/// subscription's read claims it back with the server's delivery count one higher, which is the
+/// count this delivery reports.
 pub struct RedisMessage<Env = RustStream> {
     /// The entry as it arrived: its payload located, its headers read when first asked for.
     body: EntryBody<Env>,
@@ -162,6 +163,35 @@ impl<Env: Envelope> RedisMessage<Env> {
         std::mem::take(&mut self.flight)
     }
 
+    /// A delayed retry where nothing holds the entry: the delay queue the subscription named, or
+    /// on a claiming subscription the pending entries list as it is.
+    async fn retry_after_without_hold(
+        &self,
+        handle: AckHandle,
+        delay: Duration,
+    ) -> Result<(), AckError> {
+        let Some(cfg) = self.delay.as_ref() else {
+            if let RequeueMode::LeavePending { .. } = self.requeue {
+                drop(handle);
+                return Ok(());
+            }
+            return Err(AckError::Unsupported);
+        };
+        // ZADD the delayed copy before XACK-ing the original, so a crash in between leaves a
+        // duplicate (the scheduled copy plus the still-pending original) rather than a loss.
+        cfg.schedule(
+            &handle.pool,
+            &handle.key,
+            &handle.id,
+            self.body.payload(),
+            self.body.headers(&handle.key),
+            delay,
+            self.body.envelope(),
+        )
+        .await?;
+        xack(&handle).await
+    }
+
     /// Takes what a window settles this delivery with: its entry id, and the entry a retry
     /// republishes or schedules.
     pub(crate) fn into_settle(mut self) -> (String, EntryBody<Env>) {
@@ -236,6 +266,14 @@ impl<Env: Envelope> Settle for RedisMessage<Env> {
             drop(handle);
             return Ok(());
         }
+        if requeue
+            && let Some(hold) = self.seeker.hold()
+            && hold
+                .retry_now(&handle.id, self.delivered.unwrap_or(0))
+                .await?
+        {
+            return Ok(());
+        }
         if requeue {
             republish(&handle, &self.body).await?;
         }
@@ -244,50 +282,51 @@ impl<Env: Envelope> Settle for RedisMessage<Env> {
 
     /// Whether a delay reaches Redis rather than the runtime's deferred copy.
     ///
-    /// True on a subscription that named a ZSET delay queue with
-    /// [`RedisStream::delayed_retry`](crate::RedisStream::delayed_retry), and on a
-    /// [`claiming`](crate::RedisStream::claiming) subscription, whose pending entries list is a
-    /// delayed redelivery of Redis's own. Elsewhere the runtime publishes the copy, which the
-    /// mount site can customise with `out_retry`.
+    /// True on a [`claiming`](crate::RedisStream::claiming) or
+    /// [`reclaim`](crate::RedisStream::reclaim) subscription, which holds the entry pending, and on
+    /// a subscription that named a ZSET delay queue with
+    /// [`RedisStream::delayed_retry`](crate::RedisStream::delayed_retry). Elsewhere the runtime
+    /// publishes the copy, which the mount site can customise with `out_retry`.
+    ///
+    /// A subscription whose user may not run the renewal script holds nothing: it answers as if it
+    /// claimed nothing on `reclaim`, and leaves the entry to `min_idle` on `claiming`.
     fn supports_nack_after(&self) -> bool {
-        self.delay.is_some() || matches!(self.requeue, RequeueMode::LeavePending { .. })
+        self.delay.is_some()
+            || self.seeker.hold().is_some()
+            || matches!(self.requeue, RequeueMode::LeavePending { .. })
     }
 
     /// Holds the message back for `delay` and redelivers it.
     ///
-    /// A ZSET delay queue serves the delay exactly: the delayed copy is `ZADD`ed and the original
+    /// A subscription that claims keeps the entry in the pending entries list and renews its idle
+    /// time until the delay has passed, shorter or longer than `min_idle`. No copy is made, so the
+    /// delivery count stays Redis's own. A crash during the delay brings the entry back after
+    /// `min_idle` as one more delivery.
+    ///
+    /// Elsewhere a ZSET delay queue serves the delay: the delayed copy is `ZADD`ed and the original
     /// `XACK`ed, and the subscriber's sweeper re-`XADD`s it once due, so the retry survives a
-    /// crash. Without one, a claiming subscription leaves the entry pending and claims it back on
-    /// its own `min_idle`, which is the granularity Redis offers there: a shorter delay waits
-    /// `min_idle`, a longer one is honoured by the read that finds the entry still idle.
+    /// crash.
     ///
     /// # Errors
     ///
     /// Returns [`AckError::Unsupported`] when the subscription has neither, or
-    /// [`AckError::Broker`] when the `ZADD` or `XACK` fails.
+    /// [`AckError::Broker`] when Redis refuses the command that holds or schedules the entry.
     async fn nack_after(mut self, delay: Duration) -> Result<(), AckError> {
         let handle = self.ack.take().expect("RedisMessage settled twice");
         self.seeker.ensure_open_to_settle()?;
-        let Some(cfg) = self.delay.as_ref() else {
-            if let RequeueMode::LeavePending { .. } = self.requeue {
+        if let Some(hold) = self.seeker.hold() {
+            let count = self.delivered.unwrap_or(0);
+            if hold.retry_after(&handle.id, count, delay).await? {
+                return Ok(());
+            }
+            // Refused just now, and the runtime was told this delivery is delayed here: with no
+            // queue to take it, the entry stays pending and comes back after `min_idle`.
+            if self.delay.is_none() {
                 drop(handle);
                 return Ok(());
             }
-            return Err(AckError::Unsupported);
-        };
-        // ZADD the delayed copy before XACK-ing the original, so a crash in between leaves a
-        // duplicate (the scheduled copy plus the still-pending original) rather than a loss.
-        cfg.schedule(
-            &handle.pool,
-            &handle.key,
-            &handle.id,
-            self.body.payload(),
-            self.body.headers(&handle.key),
-            delay,
-            self.body.envelope(),
-        )
-        .await?;
-        xack(&handle).await
+        }
+        self.retry_after_without_hold(handle, delay).await
     }
 }
 

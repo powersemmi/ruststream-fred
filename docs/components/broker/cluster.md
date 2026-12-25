@@ -38,6 +38,9 @@ Other slots go on as before.
 - An acknowledgement can be refused while the slot is on its way, and the entry stays where it was.
   A [`claiming`](../streams/claiming.md) or [`reclaim`](../streams/reclaim.md) subscription and a list [recovery set](../lists/recovery.md) deliver it again, so the handler sees it twice.
   Without one of them it stays pending in the group, or on the processing list.
+- The renewals of [held entries](../acknowledgement/retry-after.md#a-held-entry) are refused while their slot is on its way.
+  An entry that a `claiming` or `reclaim` subscription holds for a delay can come back early, once it has been idle `min_idle`.
+  Nothing is lost, and its delivery count is right.
 - A [sharded Pub/Sub](../pubsub/pubsub-mode.md) subscription follows its channel's slot, as [below](#pubsub-when-nodes-change).
 
 A pool the service builds itself needs [one setting of its own](./from-pool.md#on-a-cluster).
