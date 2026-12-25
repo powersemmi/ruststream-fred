@@ -15,7 +15,9 @@
 
 use std::time::Duration;
 
+use fred::interfaces::StreamsInterface;
 use ruststream::testing::TestApp;
+use ruststream_fred::context::{StreamContext, keys};
 use ruststream_fred::stream::prelude::*;
 use ruststream_fred::{DELIVERY_COUNT_HEADER, IDLE_MS_HEADER};
 use serde::{Deserialize, Serialize};
@@ -104,6 +106,48 @@ async fn handle_flaky(
     }
 }
 
+/// The stream of the handler that gives its own entry an idle time.
+#[derive(Debug, Deserialize, Outgoing, PartialEq, Serialize)]
+#[outgoing(name = "retimed")]
+struct RetimedOrder {
+    id: u64,
+}
+
+/// How long the retimed entry has left to wait, far under `min_idle`.
+const LEFT: Duration = Duration::from_secs(5);
+
+/// On its first delivery sets the entry's idle time, so it falls due [`LEFT`] from now, and leaves
+/// it pending.
+#[subscriber(RedisStream::claiming("retimed", MIN_IDLE).group("workers").consumer("worker-1"))]
+async fn handle_retimed(
+    order: &RetimedOrder,
+    ctx: &mut Context<'_, StreamContext>,
+) -> HandlerOutcome {
+    let _ = order.id;
+    if counter(ctx, DELIVERY_COUNT_HEADER) > 0 {
+        return HandlerOutcome::ack();
+    }
+    let idle = u64::try_from(MIN_IDLE.abs_diff(LEFT).as_millis()).expect("a short idle time");
+    let entry = ctx.context(keys::EntryId);
+    let claimed: Result<Vec<String>, _> = ctx
+        .context(keys::FredPool)
+        .xclaim(
+            "retimed",
+            "workers",
+            "worker-1",
+            0,
+            entry.to_string(),
+            Some(idle),
+            None,
+            None,
+            false,
+            true,
+        )
+        .await;
+    assert_eq!(claimed.expect("claimed").len(), 1);
+    HandlerOutcome::retry()
+}
+
 /// One counter of a claiming delivery. Reading it is also the assertion that it is there: every
 /// delivery of this mode carries both, so a missing one is the defect the test is looking for.
 fn counter<Kind, AppState>(ctx: &Context<'_, Kind, AppState>, name: &str) -> u64 {
@@ -127,6 +171,7 @@ fn app() -> impl App<State = ()> {
                 .out(Audit, Publish)
                 .build()
                 .include(handle_impatient)
+                .include(handle_retimed)
         },
     )
 }
@@ -280,6 +325,39 @@ async fn a_delay_shorter_than_min_idle_rounds_up_to_it() {
     tb.broker::<RedisBroker>()
         .published::<ImpatientOrder>("impatient")
         .assert_called_once();
+
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// An entry whose idle time a claim moved forward is one the harness waits for at its new due
+/// time: settling does not wait for it, and advancing to that time delivers it.
+#[tokio::test(start_paused = true)]
+async fn an_entry_given_an_idle_time_comes_due_when_the_rest_of_min_idle_has_passed() {
+    let tb = start().await;
+
+    tb.broker::<RedisBroker>()
+        .message(&RetimedOrder { id: 1 })
+        .publish()
+        .await
+        .expect("publish");
+    tb.broker::<RedisBroker>()
+        .subscriber("retimed")
+        .assert_called_once()
+        .settled(HandlerOutcome::retry());
+
+    tb.advance(LEFT.abs_diff(Duration::from_millis(100)))
+        .await
+        .expect("advance");
+    tb.broker::<RedisBroker>()
+        .subscriber("retimed")
+        .assert_called(1);
+
+    tb.advance(Duration::from_millis(100))
+        .await
+        .expect("advance");
+    tb.broker::<RedisBroker>()
+        .subscriber("retimed")
+        .assert_called(2);
 
     tb.shutdown().await.expect("shutdown");
 }

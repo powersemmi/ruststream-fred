@@ -13,6 +13,7 @@ use tokio::time::Instant;
 use super::args::{
     Args, bulk, float_text, int, not_integer, ok, server_error, syntax, text_of, wrong_type,
 };
+use super::scripts;
 use super::streams::Stream;
 use super::{Server, State, VERSION};
 
@@ -251,6 +252,10 @@ impl State {
             ("XACK", _) => self.xack(server, &mut args, now),
             ("XREADGROUP", _) => self.xreadgroup(server, &mut args, now),
             ("XAUTOCLAIM", _) => self.xautoclaim(server, &mut args, now),
+            ("XCLAIM", _) => self.xclaim(server, &mut args, now),
+            ("EVAL", _) => self.eval(server, &mut args, now),
+            ("EVALSHA", _) => self.evalsha(server, &mut args, now),
+            ("SCRIPT", sub) => self.script(sub, &mut args),
             ("XPENDING", _) => self.xpending(&mut args, now),
             ("XGROUP", Some(sub)) => self.xgroup(server, sub, &mut args, now),
             _ => Err(server_error(format!(
@@ -314,11 +319,9 @@ impl State {
                     name == "SPUBLISH",
                 )))
             }
-            "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" | "SCRIPT"
-            | "FUNCTION" => Err(server_error(format!(
-                "ERR {name} is not available in process: the in-process Redis runs no scripts or \
-                 functions; test this handler against a real server"
-            ))),
+            "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" | "FUNCTION" => {
+                Err(scripts::refused(name))
+            }
             _ => return Ok(None),
         };
         reply.map(Some)
@@ -939,6 +942,13 @@ fn keys_of(name: &str, sub: Option<&str>, values: &[Value]) -> Vec<Bytes> {
     match (name, sub) {
         ("DEL" | "UNLINK" | "EXISTS" | "MGET", _) => texts().collect(),
         ("LMOVE" | "BLMOVE" | "RPOPLPUSH" | "BRPOPLPUSH", _) => texts().take(2).collect(),
+        ("EVAL" | "EVALSHA", _) => {
+            let keys = values
+                .get(1)
+                .and_then(|count| super::args::int_of(count).ok())
+                .map_or(0, |count| usize::try_from(count).unwrap_or(0));
+            texts().skip(2).take(keys).collect()
+        }
         ("BRPOP" | "BLPOP", _) => {
             let keys: Vec<Bytes> = texts().collect();
             keys[..keys.len().saturating_sub(1)].to_vec()
@@ -955,7 +965,7 @@ fn keys_of(name: &str, sub: Option<&str>, values: &[Value]) -> Vec<Bytes> {
         (
             "PING" | "ECHO" | "QUIT" | "RESET" | "SELECT" | "CLIENT" | "INFO" | "PUBLISH"
             | "SUBSCRIBE" | "PSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "FLUSHALL" | "FLUSHDB"
-            | "READONLY" | "READWRITE" | "MULTI" | "EXEC" | "DISCARD",
+            | "READONLY" | "READWRITE" | "MULTI" | "EXEC" | "DISCARD" | "SCRIPT",
             _,
         ) => Vec::new(),
         _ => texts().take(1).collect(),
