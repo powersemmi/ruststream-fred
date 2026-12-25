@@ -5,7 +5,8 @@
 //! cargo test --example manual_redis_pipelining_commands --features testing
 //! REDIS_TEST_URL=redis://127.0.0.1:6379 RUSTSTREAM_REQUIRE_LIVE=1 \
 //!     cargo test --example manual_redis_pipelining_commands --features testing
-//! cargo run --example manual_redis_pipelining_commands -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example manual_redis_pipelining_commands --features testing,ruststream/logging -- run
 //! ```
 
 use std::future::{Future, ready};

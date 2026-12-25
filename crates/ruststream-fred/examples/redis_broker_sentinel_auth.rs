@@ -41,8 +41,10 @@ fn broker(data_password: &str, sentinel_password: &str) -> RedisBroker {
 
 #[ruststream::app]
 fn app() -> impl App<State = ()> {
-    let data_password = env::var("REDIS_PASSWORD").unwrap_or_default();
-    let sentinel_password = env::var("SENTINEL_PASSWORD").unwrap_or_default();
+    let data_password = env::var("REDIS_PASSWORD")
+        .expect("REDIS_PASSWORD holds the password of the ACL user `worker`");
+    let sentinel_password = env::var("SENTINEL_PASSWORD")
+        .expect("SENTINEL_PASSWORD holds the password of the sentinel user `monitor`");
     service(broker(&data_password, &sentinel_password))
 }
 // --8<-- [end:broker]
@@ -54,11 +56,11 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_fred::stream::prelude::*;
 
-    use super::{Order, app};
+    use super::{Order, broker, service};
 
     #[tokio::test]
     async fn a_service_with_sentinel_credentials_takes_an_order() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::start(app()).await?;
+        let tb = TestApp::start(service(broker("workerpass", "monitorpass"))).await?;
         tb.broker::<RedisBroker>()
             .message(&Order { id: 8 })
             .publish()

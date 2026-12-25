@@ -33,7 +33,7 @@ ruststream-fred = { version = "0.8", features = ["asyncapi"] }
 ```
 
 The service registers its broker under the label `redis`, the key of its server in the document.
-`cargo run --example redis_asyncapi --features asyncapi -- asyncapi gen` prints the document.
+`REDIS_PASSWORD=workerpass cargo run --example redis_asyncapi --features asyncapi -- asyncapi gen` prints the document.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

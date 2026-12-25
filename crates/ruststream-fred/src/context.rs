@@ -147,7 +147,8 @@ impl<Env: Envelope> BuildContext<RedisMessage<Env>> for StreamContext {
 /// #     id: u64,
 /// # }
 ///
-/// /// A batch that saw the poison marker rewinds the group once the batch is settled.
+/// /// A batch that saw the poison marker moves the group to the tail: the backlog behind the
+/// /// marker is skipped.
 /// #[subscriber(RedisStream::new("orders").group("workers"))]
 /// async fn work(
 ///     batch: &[Order],
@@ -156,7 +157,7 @@ impl<Env: Envelope> BuildContext<RedisMessage<Env>> for StreamContext {
 ///     if batch.iter().any(|order| order.id == 0)
 ///         && ctx
 ///             .context(keys::SeekHandle)
-///             .seek(RedisGroupPosition::beginning())
+///             .seek(RedisGroupPosition::end())
 ///             .await
 ///             .is_err()
 ///     {
@@ -216,24 +217,40 @@ impl PubSubContext {
     /// # Examples
     ///
     /// ```
-    /// use std::error::Error;
-    ///
-    /// use fred::clients::Pool;
-    /// use fred::types::config::Config;
+    /// # mod demo {
     /// use ruststream_fred::context::PubSubContext;
+    /// use ruststream_fred::pubsub::prelude::*;
+    /// use serde::Deserialize;
     ///
-    /// /// The region a fan-out delivery belongs to, read off the channel it arrived on.
-    /// fn region(cx: &PubSubContext) -> &str {
-    ///     cx.channel().rsplit_once('.').map_or("", |(_, region)| region)
+    /// #[derive(Deserialize)]
+    /// struct Event {
+    ///     kind: String,
     /// }
     ///
-    /// # fn main() -> Result<(), Box<dyn Error>> {
-    /// // An unconnected pool: `Pool::new` opens no socket.
-    /// let pool = Pool::new(Config::default(), None, None, None, 1)?;
-    /// let cx = PubSubContext::new("events.eu", true, pool);
-    /// assert_eq!(region(&cx), "eu");
-    /// # Ok(())
+    /// /// One subscription for every region: the channel says which one an event belongs to.
+    /// #[subscriber(RedisPubSubPattern::new("events.*"))]
+    /// async fn route(event: &Event, ctx: &mut Context<'_, PubSubContext>) -> HandlerOutcome {
+    ///     let channel = ctx.context(keys::Channel);
+    ///     let region = channel.rsplit_once('.').map_or("", |(_, region)| region);
+    ///     tracing::info!(event.kind, region, "event");
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// #[ruststream::app]
+    /// fn app() -> impl App {
+    ///     RustStream::new(AppInfo::new("events", "0.1.0")).with_broker(
+    ///         RedisBroker::standalone("redis://localhost:6379"),
+    ///         |b| {
+    ///             // A glob is no channel a `PUBLISH` can name, so the mount site says where a
+    ///             // retry copy goes.
+    ///             b.include(route)
+    ///                 .out_retry(Publish::default())
+    ///                 .to("events.retry")
+    ///         },
+    ///     )
+    /// }
     /// # }
+    /// # fn main() {}
     /// ```
     #[must_use]
     pub fn new(channel: impl Into<String>, from_pattern: bool, pool: Pool) -> Self {
@@ -282,6 +299,7 @@ impl<Env: Envelope> BuildContext<RedisPubSubMessage<Env>> for PubSubContext {
 /// ```
 /// # mod demo {
 /// use fred::interfaces::KeysInterface;
+/// use fred::types::Expiration;
 /// use ruststream::prelude::*;
 /// use ruststream::subscriber;
 /// use ruststream_fred::RedisList;
@@ -289,12 +307,21 @@ impl<Env: Envelope> BuildContext<RedisPubSubMessage<Env>> for PubSubContext {
 /// # #[derive(serde::Deserialize)]
 /// # struct Job { id: u64 }
 ///
-/// /// Runs a job once: a delivery of a job seen before counts past one and is dropped.
+/// /// Skips a job already done. The mark is set after the work, so a crash in between runs the
+/// /// job again and never loses it.
 /// #[subscriber(RedisList::new("jobs").reliable())]
 /// async fn work(job: &Job, Ctx(pool): Ctx<keys::FredPool>) -> HandlerOutcome {
-///     match pool.incr::<i64, _>(format!("jobs.seen:{}", job.id)).await {
-///         Ok(1) => HandlerOutcome::ack(),
-///         Ok(_) => HandlerOutcome::drop(),
+///     let done = format!("jobs.done:{}", job.id);
+///     match pool.exists::<bool, _>(&done).await {
+///         Ok(false) => {}
+///         Ok(true) => return HandlerOutcome::ack(),
+///         Err(_) => return HandlerOutcome::retry(),
+///     }
+///     tracing::info!(job.id, "running");
+///     // A day is long past any redelivery of this job.
+///     let day = Some(Expiration::EX(86_400));
+///     match pool.set::<(), _, _>(done, 1, day, None, false).await {
+///         Ok(()) => HandlerOutcome::ack(),
 ///         Err(_) => HandlerOutcome::retry(),
 ///     }
 /// }

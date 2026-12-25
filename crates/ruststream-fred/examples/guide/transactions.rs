@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! docker run -p 6379:6379 redis:8.4
-//! cargo run --example guide_transactions --features testing -- run
+//! cargo run --example guide_transactions --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_fred::stream::prelude::*;
@@ -84,6 +84,8 @@ async fn ship(
             item: item.clone(),
         };
         if transaction.message(&shipment).publish().await.is_err() {
+            // The abort drops the buffered shipments on purpose; the parcel comes back whole.
+            let _ = transaction.abort().await;
             return HandlerOutcome::retry();
         }
     }

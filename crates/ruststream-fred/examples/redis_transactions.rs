@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example redis_transactions --features testing
-//! cargo run --example redis_transactions -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example redis_transactions --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_fred::stream::prelude::*;

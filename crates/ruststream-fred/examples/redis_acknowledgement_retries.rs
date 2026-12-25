@@ -3,10 +3,12 @@
 //!
 //! ```text
 //! cargo test --example redis_acknowledgement_retries --features testing
-//! cargo run --example redis_acknowledgement_retries --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example redis_acknowledgement_retries --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use ruststream_fred::stream::prelude::*;
@@ -43,6 +45,9 @@ struct AppState {
 
 /// How long a payment the gateway timed out on waits before it is charged again.
 const RECHECK: Duration = Duration::from_secs(30);
+
+/// How many times a payment is charged before it is given up.
+const TRIES: NonZeroU32 = nonzero!(5);
 
 // --8<-- [start:retry_after]
 /// A timed-out charge comes back after `RECHECK`: the runtime holds a copy and publishes it to
@@ -91,7 +96,13 @@ fn app() -> impl App<State = AppState> {
             Ok::<_, Infallible>(AppState { gateway })
         })
         .with_broker(RedisBroker::standalone("redis://localhost:6379"), |b| {
-            b.include(charge_card).include(charge_bank)
+            // A payment the gateway never charges ends in a failed stream after `TRIES`.
+            b.include(charge_card)
+                .max_attempts(TRIES)
+                .dead_letter("card-payments.failed")
+                .include(charge_bank)
+                .max_attempts(TRIES)
+                .dead_letter("bank-payments.failed")
         })
 }
 
@@ -164,6 +175,33 @@ mod tests {
             .published::<Payment>("bank-payments")
             .assert_called(2)
             .with_header(RETRY_COUNT_HEADER, "1");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_payment_never_charged_ends_in_the_failed_stream() -> Result<(), Box<dyn Error>> {
+        for stream in ["card-payments", "bank-payments"] {
+            let tb = TestApp::start(app()).await?;
+            tb.broker::<RedisBroker>()
+                .message(&TIMES_OUT)
+                .to(stream)
+                .publish()
+                .await?;
+
+            for _ in 0..6 {
+                tb.advance(RECHECK).await?;
+            }
+
+            tb.broker::<RedisBroker>()
+                .subscriber(stream)
+                .assert_called(5);
+            tb.broker::<RedisBroker>()
+                .published::<Payment>(&format!("{stream}.failed"))
+                .assert_called_once()
+                .with(&TIMES_OUT)
+                .with_header(RETRY_COUNT_HEADER, "5");
+            tb.shutdown().await?;
+        }
         Ok(())
     }
 }

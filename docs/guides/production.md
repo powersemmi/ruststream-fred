@@ -18,6 +18,7 @@ This guide configures the broker for both.
 ```
 
 The deployment provides the address and the credentials in environment variables, so no secret sits in the source.
+An unset variable stops the service at startup with an error that names it.
 [`credentials`](../components/broker/authentication.md) sets an ACL user and its password, and it works on every topology.
 It is the only way to authenticate a cluster or a sentinel set, whose seed lists carry no password.
 On a standalone server it wins over a user and a password written into the URL.

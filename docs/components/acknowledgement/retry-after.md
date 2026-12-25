@@ -24,6 +24,7 @@ A `claiming` subscription keeps the entry pending instead, so the delay rounds u
 ## Example
 
 A card payment the gateway timed out on is charged again 30 seconds later.
+The mount gives it five tries under a [cap](./dead-letter.md) and then moves it to `card-payments.failed`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

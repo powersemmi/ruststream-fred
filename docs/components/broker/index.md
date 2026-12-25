@@ -31,7 +31,7 @@ A consumer group the server lost is created again and reads the stream from its 
 ## Example
 
 The service reads the stream `orders` in the group `workers`.
-`cargo run --example redis_broker --features testing -- run` starts it against a server on `localhost:6379`.
+`cargo run --example redis_broker --features testing,ruststream/logging -- run` starts it against a server on `localhost:6379`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

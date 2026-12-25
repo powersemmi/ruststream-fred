@@ -23,6 +23,8 @@ A pattern registration that names neither does not start, and the error names th
 ## Example
 
 The fraud screen reads every `payments.*` channel; a retry copy goes to `payments.retry`, which the pattern reads again.
+The mount gives a payment five tries under a [cap](./dead-letter.md) and then leaves it.
+A dead letter here would be a `PUBLISH` that nobody may hear, so the mount names none.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example manual_redis_transactions_transaction --features testing
-//! cargo run --example manual_redis_transactions_transaction -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example manual_redis_transactions_transaction --features testing,ruststream/logging -- run
 //! ```
 
 use std::process::ExitCode;
@@ -68,10 +69,11 @@ where
                 order_id: order.id,
                 item: item.clone(),
             };
-            txn.message(&shipment)
-                .publish()
-                .await
-                .map_err(|_| HandlerOutcome::retry())?;
+            if txn.message(&shipment).publish().await.is_err() {
+                // The abort drops the buffered shipments on purpose; the order comes back whole.
+                let _ = txn.abort().await;
+                return Err(HandlerOutcome::retry());
+            }
         }
         txn.commit().await.map_err(|_| HandlerOutcome::retry())
     }

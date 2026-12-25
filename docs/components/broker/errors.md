@@ -35,6 +35,7 @@ The enum is `#[non_exhaustive]`, so a `match` on it ends with a wildcard arm.
 
 A ledger entry the server refuses is logged with its cause, and the order is settled as a retry.
 The subscription claims the order back once it has been idle thirty seconds.
+The mount gives an order five tries under a [cap](../acknowledgement/dead-letter.md) and then moves it to `orders.failed`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

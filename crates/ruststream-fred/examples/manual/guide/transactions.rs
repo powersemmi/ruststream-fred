@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! docker run -p 6379:6379 redis:8.4
-//! cargo run --example manual_guide_transactions --features testing -- run
+//! cargo run --example manual_guide_transactions --features testing,ruststream/logging -- run
 //! ```
 
 use std::future::{Future, ready};
@@ -116,11 +116,11 @@ where
                 order_id: parcel.order_id,
                 item: item.clone(),
             };
-            transaction
-                .message(&shipment)
-                .publish()
-                .await
-                .map_err(|_| HandlerOutcome::retry())?;
+            if transaction.message(&shipment).publish().await.is_err() {
+                // The abort drops the buffered shipments on purpose; the parcel comes back whole.
+                let _ = transaction.abort().await;
+                return Err(HandlerOutcome::retry());
+            }
         }
         transaction
             .commit()

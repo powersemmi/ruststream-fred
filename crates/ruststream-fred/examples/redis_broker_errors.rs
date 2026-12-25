@@ -47,15 +47,22 @@ async fn book(order: &Order, Out(ledger): Out<impl Publisher, Ledger>) -> Handle
 
 #[ruststream::app]
 fn app() -> impl App<State = ()> {
-    RustStream::new(AppInfo::new("orders", "0.1.0"))
-        .with_broker(RedisBroker::standalone("redis://localhost:6379"), |b| {
-            b.include(book).out(Ledger, list::Publish::new())
-        })
+    RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
+        RedisBroker::standalone("redis://localhost:6379"),
+        |b| {
+            // An order whose entry is refused every time ends in `orders.failed`.
+            b.include(book)
+                .max_attempts(nonzero!(5u32))
+                .dead_letter("orders.failed")
+                .out(Ledger, list::Publish::new())
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::time::Duration;
 
     use super::{LedgerEntry, Order, app};
     use ruststream::testing::TestApp;
@@ -103,6 +110,31 @@ mod tests {
             .subscriber("orders")
             .assert_called_once()
             .settled(HandlerOutcome::retry());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_refused_every_time_ends_in_the_failed_stream() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let old = LedgerEntry {
+            order_id: 0,
+            amount: 0,
+        };
+        tb.broker::<RedisBroker>().message(&old).publish().await?;
+        let order = Order { id: 3, amount: 10 };
+        tb.broker::<RedisBroker>().message(&order).publish().await?;
+
+        for _ in 0..6 {
+            tb.advance(Duration::from_secs(30)).await?;
+        }
+
+        tb.broker::<RedisBroker>()
+            .subscriber("orders")
+            .assert_called(5);
+        tb.broker::<RedisBroker>()
+            .published::<Order>("orders.failed")
+            .assert_called_once()
+            .with(&order);
         Ok(())
     }
 

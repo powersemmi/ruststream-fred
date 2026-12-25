@@ -113,11 +113,16 @@ pub(crate) const PAYLOAD_FIELD: &str = "_payload";
 ///         headers: &HeaderMap,
 ///         value: &mut Vec<u8>,
 ///     ) -> Result<(), SealError> {
-///         let meta: BTreeMap<&str, String> = headers
+///         // The layout is text: what is not UTF-8 is refused, since replacing bytes would
+///         // publish a message the producer never sent.
+///         let text = |bytes| {
+///             std::str::from_utf8(bytes).map_err(|err| SealError::Encode(Box::new(err)))
+///         };
+///         let meta = headers
 ///             .iter()
-///             .map(|(name, text)| (name, String::from_utf8_lossy(text).into_owned()))
-///             .collect();
-///         let body = String::from_utf8_lossy(payload);
+///             .map(|(name, value)| Ok((name, text(value)?)))
+///             .collect::<Result<BTreeMap<_, _>, SealError>>()?;
+///         let body = text(payload)?;
 ///         serde_json::to_writer(value, &serde_json::json!({ "meta": meta, "body": body }))
 ///             .map_err(|err| SealError::Encode(Box::new(err)))
 ///     }

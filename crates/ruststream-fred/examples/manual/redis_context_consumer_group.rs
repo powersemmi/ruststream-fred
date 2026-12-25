@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example manual_redis_context_consumer_group --features testing
-//! cargo run --example manual_redis_context_consumer_group -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example manual_redis_context_consumer_group --features testing,ruststream/logging -- run
 //! ```
 
 use std::future::{Future, ready};

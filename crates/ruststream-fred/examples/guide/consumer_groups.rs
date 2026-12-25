@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! docker run -p 6379:6379 redis:8.4
-//! cargo run --example guide_consumer_groups --features testing -- run
+//! cargo run --example guide_consumer_groups --features testing,ruststream/logging -- run
 //! ```
 
 // `main` runs the service for Redis 8.4; the service for older servers is built by its tests.
