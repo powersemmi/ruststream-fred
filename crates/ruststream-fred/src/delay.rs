@@ -2,7 +2,10 @@
 //!
 //! `retry_after(delay)` (a handler returning [`HandlerOutcome::retry_after`], or a delivery
 //! `nack_after`-ed) asks the broker to redeliver a message no sooner than `delay` from now. Redis
-//! Streams have no native per-message delay, so without this the runtime falls back to its
+//! Streams have no native per-message delay. A
+//! [`claiming`](crate::RedisStream::claiming) or [`reclaim`](crate::RedisStream::reclaim)
+//! subscription holds the entry pending until the delay has passed. On a
+//! [`new`](crate::RedisStream::new) one, without this module the runtime falls back to its
 //! broker-agnostic deferred re-publish: the mount site binds the publisher that copy leaves
 //! through with `out_retry`, and the copy is at-most-once over the delay window (a process crash
 //! before the timer fires loses it). A registration that binds nothing drops the delay and

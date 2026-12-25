@@ -20,7 +20,7 @@ What a handler queued follows its delivery's outcome:
 | --- | --- | --- |
 | `ack` | sent, before the settle | the form's own: `XACK`, `LREM` |
 | `drop` | dropped | sent alone |
-| `retry`, [`retry_after`](../acknowledgement/retry-after.md) | dropped | the retry's: the copy or the `ZADD`, then `XACK` |
+| `retry`, [`retry_after`](../acknowledgement/retry-after.md) | dropped | the retry's: the copy or the `ZADD`, then `XACK`; on `claiming` and `reclaim`, what [holds the entry](../acknowledgement/retry-after.md#a-held-entry) |
 | unsettled | dropped | none: the entry stays pending |
 
 [Pub/Sub](../pubsub/index.md) and a [simple list](../lists/index.md) settle nothing, so on them every outcome but `ack` drops the segment.

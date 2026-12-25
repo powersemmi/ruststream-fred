@@ -45,7 +45,7 @@ import TabItem from '@theme/TabItem';
 | --- | --- | --- |
 | `ack` | 发送，在结算之前 | `XACK` |
 | `drop` | 丢弃 | `XACK` |
-| `retry`、`retry_after` | 丢弃 | 重试副本，然后 `XACK` |
+| `retry`、`retry_after` | 丢弃 | 重试副本，然后 `XACK`；在 `claiming` 和 `reclaim` 上，条目[保持待处理](../components/acknowledgement/index.md#retries-by-subscription) |
 | 未结算 | 丢弃 | 无：条目保持待处理 |
 
 `accept` 为每一行排队一次推入。

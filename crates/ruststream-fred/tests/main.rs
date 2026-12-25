@@ -21,6 +21,7 @@ mod envelopes;
 mod framing;
 mod fred_pool;
 mod harness_manual;
+mod hold;
 mod in_process_fred;
 mod integration_claiming;
 mod integration_fred;

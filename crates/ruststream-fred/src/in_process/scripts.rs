@@ -1,4 +1,4 @@
-//! Scripts on the in-process server: it runs the one this crate sends, as the same steps over its
+//! Scripts on the in-process server: it runs the ones this crate sends, as the same steps over its
 //! own state, and refuses any other.
 
 use bytes::Bytes;
@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 use super::args::{Args, bulk, bytes_of, int_of, server_error};
 use super::{Server, State};
-use crate::hold::RENEW_SCRIPT;
+use crate::hold::{PROBE_SCRIPT, RENEW_SCRIPT};
 
 /// What `SCRIPT LOAD` answers for the renewal script, in the shape of a SHA1.
 const RENEWAL: &str = "0000000000000000000000000000000072656e77";
@@ -43,7 +43,12 @@ impl State {
         args: &mut Args<'_>,
         now: Instant,
     ) -> Result<Value, Error> {
-        if args.text()? != RENEW_SCRIPT {
+        let script = args.text()?;
+        // Every command of a renewal is open to the in-process client.
+        if script == PROBE_SCRIPT {
+            return Ok(Value::String("".into()));
+        }
+        if script != RENEW_SCRIPT {
             return Err(refused("EVAL"));
         }
         // An `EVAL` leaves its script in the cache.
@@ -79,9 +84,8 @@ impl State {
         let key = args.bytes()?;
         let group = args.bytes()?;
         let consumer = args.bytes()?;
-        let idle = args.bytes()?;
         let mut held = Vec::new();
-        for [id, count] in args.rest()?.as_chunks::<2>().0 {
+        for [id, count, idle] in args.rest()?.as_chunks::<3>().0 {
             if !self.holds(&key, &group, &consumer, id, count, now)? {
                 continue;
             }

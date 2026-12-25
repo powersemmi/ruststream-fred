@@ -60,6 +60,7 @@ use ruststream::codec::MsgpackCodec;
 
 use crate::{
     error::RedisError,
+    hold::Hold,
     list::{ListWire, RedisList, RedisListPublish, RedisListPublisher, RedisListSubscriber},
     pipeline::{Owner, Rounds},
     publisher::{RedisDefaultPublisher, RedisPublish, RedisPublisher},
@@ -1245,6 +1246,25 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         ensure_group(pool, def.key(), &group, def.start().as_id()).await?;
         let reader = self.read_connection().await?;
         let delay = def.delay_config().map(|cfg| cfg.on(self.core.loopback()));
+        let hold = self
+            .hold(
+                &connection,
+                def.key(),
+                def.mode(),
+                &group,
+                &consumer,
+                &reader,
+            )
+            .await;
+        // The queue is still swept: it may hold copies an earlier version left there.
+        if hold.is_some() && delay.is_some() {
+            warn!(
+                subscription = def.key(),
+                group,
+                "delayed_retry has no effect on a claiming or reclaiming subscription: a delayed \
+                 retry holds the entry. The step goes away in 0.9"
+            );
+        }
         let tap = self.stream_tap(&def, &group, &consumer, delay.as_ref());
         recorded.keep();
         Ok(RedisSubscriber::new(
@@ -1256,9 +1276,52 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
             def.block_or_default(),
             def.mode(),
             delay,
+            hold,
             tap,
             envelope,
         ))
+    }
+
+    /// The held entries of a subscription that claims. `None` on one that only reads new entries,
+    /// and where the user may not run the renewal: its retries then work without a hold.
+    async fn hold(
+        &self,
+        connection: &Arc<Connection>,
+        key: &str,
+        mode: ReadMode,
+        group: &str,
+        consumer: &str,
+        reader: &ReadConnection,
+    ) -> Option<Arc<Hold>> {
+        let (min_idle, blocks) = match mode {
+            ReadMode::Fresh => return None,
+            ReadMode::Reclaim { min_idle } => (min_idle, false),
+            ReadMode::Claiming { min_idle } => (min_idle, true),
+        };
+        // The in-process server wakes its blocked readers itself.
+        #[cfg(feature = "testing")]
+        let blocks = blocks && self.core.loopback().server().is_none();
+        let blocked = blocks.then(|| reader.client().clone());
+        Hold::load(
+            Arc::clone(connection),
+            key,
+            group,
+            consumer,
+            min_idle,
+            blocked,
+            self.runtime().clone(),
+        )
+        .await
+        .inspect_err(|missing| {
+            warn!(
+                subscription = key,
+                group,
+                %missing,
+                cost = crate::hold::UNHELD,
+                "a retry on this subscription holds nothing"
+            );
+        })
+        .ok()
     }
 
     /// Registers a stream subscription with the in-process server, and records it for the

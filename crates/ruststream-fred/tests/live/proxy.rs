@@ -1,11 +1,13 @@
 //! A TCP proxy in front of the plain server, for the tests that take a connection away.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinHandle};
 
 /// Forwards every connection to the server behind it until the test cuts it.
@@ -20,6 +22,36 @@ struct Links {
     /// One per accepted connection, in the order they were accepted.
     open: Mutex<Vec<AbortHandle>>,
     refusing: AtomicBool,
+    /// While set, what either side sends waits in the proxy.
+    stalled: watch::Sender<bool>,
+    /// While set, a script waits in the proxy, and what follows it on its connection with it.
+    stalled_scripts: watch::Sender<bool>,
+    /// How many scripts clients sent through.
+    scripts: Arc<AtomicUsize>,
+}
+
+/// Forwards one direction, holding what arrives while the proxy is stalled.
+async fn pipe(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    mut stalled: watch::Receiver<bool>,
+    mut stalled_scripts: watch::Receiver<bool>,
+    scripts: Arc<AtomicUsize>,
+) {
+    let mut buffer = [0; 4096];
+    while let Ok(read @ 1..) = from.read(&mut buffer).await {
+        let sent = buffer[..read]
+            .windows(b"EVALSHA\r\n".len())
+            .filter(|word| word == b"EVALSHA\r\n")
+            .count();
+        scripts.fetch_add(sent, Ordering::SeqCst);
+        if (sent > 0 && stalled_scripts.wait_for(|stalled| !stalled).await.is_err())
+            || stalled.wait_for(|stalled| !stalled).await.is_err()
+            || to.write_all(&buffer[..read]).await.is_err()
+        {
+            return;
+        }
+    }
 }
 
 impl Proxy {
@@ -34,14 +66,22 @@ impl Proxy {
         let links = Arc::new(Links::default());
         let accepted = Arc::clone(&links);
         let accepting = tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
+            while let Ok((client, _)) = listener.accept().await {
                 if accepted.refusing.load(Ordering::SeqCst) {
                     continue;
                 }
                 let upstream = upstream.clone();
+                let stalled = accepted.stalled.subscribe();
+                let stalled_scripts = accepted.stalled_scripts.subscribe();
+                let scripts = Arc::clone(&accepted.scripts);
                 let link = tokio::spawn(async move {
-                    let mut server = TcpStream::connect(upstream).await.expect("upstream");
-                    let _ = copy_bidirectional(&mut client, &mut server).await;
+                    let server = TcpStream::connect(upstream).await.expect("upstream");
+                    let (client_in, client_out) = client.into_split();
+                    let (server_in, server_out) = server.into_split();
+                    tokio::select! {
+                        () = pipe(client_in, server_out, stalled.clone(), stalled_scripts.clone(), scripts) => {}
+                        () = pipe(server_in, client_out, stalled, stalled_scripts, Arc::default()) => {}
+                    }
                 });
                 accepted
                     .open
@@ -60,6 +100,21 @@ impl Proxy {
     /// The URL of the server as seen through the proxy.
     pub(crate) fn url(&self) -> String {
         format!("redis://{}", self.address)
+    }
+
+    /// The `EVALSHA` commands sent through so far.
+    pub(crate) fn scripts(&self) -> usize {
+        self.links.scripts.load(Ordering::SeqCst)
+    }
+
+    /// Holds back everything on the way in either direction, or lets it through again.
+    pub(crate) fn stall(&self, stalled: bool) {
+        self.links.stalled.send_replace(stalled);
+    }
+
+    /// Holds back the scripts on their way, or lets them through again.
+    pub(crate) fn stall_scripts(&self, stalled: bool) {
+        self.links.stalled_scripts.send_replace(stalled);
     }
 
     /// Closes the connection accepted `nth`, counted from zero, and every new one from now on.

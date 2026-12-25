@@ -101,7 +101,7 @@ A batch handler reads the same handle with `ctx.context(keys::SeekHandle)` on it
 
 A delivery knows its own position: [`Ctx<keys::Position>`](../components/positions/seek.md) is the cursor that redelivers it.
 A seek to it delivers the same entry again, then the entries after it, in stream order.
-A handler that must keep order on a transient failure can seek there instead of returning `retry`, because on a stream `retry` appends a copy at the tail.
+A handler that must keep order on a transient failure can seek there instead of returning `retry`, because on a `new` stream subscription `retry` appends a copy at the tail.
 [`Ctx<keys::EntryId>`](../components/positions/entry-id.md) is the entry's own id, and `RedisGroupPosition::after(id)` builds a position from an id stored elsewhere.
 
 ## What a seek leaves alone
@@ -110,7 +110,8 @@ A seek moves the cursor and nothing else.
 
 - An entry delivered and not acknowledged stays in the group's pending entries list, and a [reclaim](../components/streams/reclaim.md) or [claiming](../components/streams/claiming.md) subscription still finds it.
 - A copy waiting in a [delay](../components/acknowledgement/delayed-retry.md) set is appended when it falls due, wherever the group reads.
-- A replayed entry is read as a new delivery, and Redis counts its deliveries from one again. A claiming subscription caps its attempts from the replay on, and the framework's own retry count does not move.
+- An entry a claiming or reclaiming subscription [holds](../components/acknowledgement/retry-after.md#a-held-entry) for a delay stays pending until it falls due.
+- A replayed entry is read as a new delivery, and Redis counts its deliveries from one again. A claiming or reclaiming subscription caps its attempts from the replay on, and the framework's own retry count does not move.
 
 ## Retention
 

@@ -11,7 +11,7 @@ import TabItem from '@theme/TabItem';
 
 [`DelayedRetry::DurableZset`](api:ruststream_fred::DelayedRetry::DurableZset) parks a delayed delivery in a sorted set, so the retry survives a crash and fires at its due time.
 
-A stream subscription takes it with [`RedisStream::delayed_retry`](api:ruststream_fred::stream::RedisStream::delayed_retry).
+A [`new`](../streams/index.md) stream subscription takes it with [`RedisStream::delayed_retry`](api:ruststream_fred::stream::RedisStream::delayed_retry).
 A [`retry_after`](./retry-after.md) then adds the entry to the sorted set with `ZADD`, scored by its due time, with its retry count raised by one.
 The original is acknowledged with `XACK` once the entry is parked.
 Each read of the subscription sweeps the set and appends the entries that are due back onto the stream, each under a new id.
@@ -21,7 +21,8 @@ The sweep runs once per read, so the `block` interval sets how late a due entry 
 Scores are wall-clock epoch milliseconds, so the clocks of the services that share a set have to agree.
 `ttl` expires a set no retry has refreshed for that long, and it has to exceed the longest delay, or entries are dropped before they are due.
 The set costs keys, memory and a sweep, so a subscription has it only when its descriptor names it.
-On a `claiming` subscription the set honours the delay as asked, instead of rounding it to `min_idle`.
+A [`claiming`](../streams/claiming.md) or [`reclaim`](../streams/reclaim.md) subscription [holds the entry](./retry-after.md#a-held-entry) instead: the step has no effect there, the start logs a warning that says so, and the step goes away in 0.9.
+Copies that already lie in the set are still delivered.
 
 ## Example
 

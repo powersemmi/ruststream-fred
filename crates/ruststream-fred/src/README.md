@@ -126,7 +126,7 @@ item's own documentation keeps the detail.
 ## Acknowledgement
 
 - [Acknowledgement][c-acknowledgement]: what `ack` and `nack` do on each form.
-- [retry_after][c-retry-after]: a delayed retry through the runtime's copy.
+- [retry_after][c-retry-after]: a delayed retry, a held pending entry or the runtime's copy.
 - [DelayedRetry][c-delayed-retry]: [`DelayedRetry`], a delay queue that survives a restart.
 - [dead_letter][c-dead-letter]: the retry cap and where a spent message goes.
 - [Counts][c-counts]: [`DELIVERY_COUNT_HEADER`] and [`IDLE_MS_HEADER`] from the claiming modes.

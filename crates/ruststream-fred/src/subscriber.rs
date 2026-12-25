@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{Debug, Formatter};
+use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +25,7 @@ use crate::claim::{self, ClaimedEntry};
 use crate::connection::{Connection, ReadConnection, pick};
 use crate::delay::DelayConfig;
 use crate::envelope::{EntryBody, Envelope, Meta, RustStream};
+use crate::hold::{Hold, HoldGuard};
 use crate::loopback::Tap;
 use crate::message::RedisMessage;
 use crate::pipeline::{Round, RoundMessage, StreamForm, Window};
@@ -101,8 +103,13 @@ pub struct RedisSubscriber<Env = RustStream> {
     /// Set when the subscription opted into a durable ZSET delay queue; drives native `nack_after`
     /// on each delivery and the due-entry sweep on each fetch.
     delay: Option<DelayConfig>,
+    /// The held entries of a claiming or reclaiming subscription, ended with it.
+    hold: Option<HoldGuard>,
     /// Reclaim cursor; advances across `XAUTOCLAIM` calls, unused in fresh mode.
     cursor: String,
+    /// Set when a held entry fell due behind the cursor: the scan runs to its end and starts over
+    /// without a pause.
+    rescan: bool,
     /// Entries fetched but not yet yielded.
     buffer: VecDeque<Entry>,
     /// The wait before the next read while reads fail.
@@ -147,16 +154,20 @@ impl<Env: Envelope> RedisSubscriber<Env> {
         block: Duration,
         mode: ReadMode,
         delay: Option<DelayConfig>,
+        hold: Option<Arc<Hold>>,
         tap: Tap,
         envelope: Env,
     ) -> Self {
         let generation = Arc::new(AtomicU64::new(0));
-        let seeker = Arc::new(RedisGroupSeeker::new(
-            Arc::clone(&connection),
-            key.as_str(),
-            group.as_str(),
-            Arc::clone(&generation),
-        ));
+        let seeker = Arc::new(
+            RedisGroupSeeker::new(
+                Arc::clone(&connection),
+                key.as_str(),
+                group.as_str(),
+                Arc::clone(&generation),
+            )
+            .with_hold(hold.clone()),
+        );
         Self {
             connection,
             reader,
@@ -166,7 +177,9 @@ impl<Env: Envelope> RedisSubscriber<Env> {
             block,
             mode,
             delay,
+            hold: hold.map(HoldGuard),
             cursor: RECLAIM_START.to_owned(),
+            rescan: false,
             buffer: VecDeque::new(),
             pause: ReadPause::default(),
             generation,
@@ -231,6 +244,7 @@ impl<Env: Envelope> RedisSubscriber<Env> {
             self.group.as_str(),
             self.delay.clone(),
             self.mode.requeue(),
+            self.hold.as_ref().map(|HoldGuard(hold)| Arc::clone(hold)),
         )
     }
 
@@ -311,6 +325,11 @@ impl<Env: Envelope> RedisSubscriber<Env> {
             Err(err) if lost_group(&err) => return self.recreate_group().await,
             Err(err) => return Err(err),
         };
+        // Before the seek check: an entry dropped there was delivered to this consumer all the same.
+        if let Some(HoldGuard(hold)) = &self.hold {
+            hold.delivered(entries.iter().map(|entry| entry.id.as_str()))
+                .await;
+        }
         if selected_at != self.generation.load(Ordering::Acquire) {
             // A seek overtook this read; drop its entries and let the caller read again.
             #[cfg(feature = "testing")]
@@ -397,6 +416,14 @@ impl<Env: Envelope> RedisSubscriber<Env> {
         // default "hash the first key" policy would route the read by the group name.
         // Every argument goes as a string, which is what a Redis command is on the wire. The
         // client takes them with the command, so a repeat builds its own.
+        // A held entry is read when it is due, not when a long block happens to end.
+        let (block, reading) = match &self.hold {
+            Some(HoldGuard(hold)) => {
+                let (block, reading) = hold.begin_read(self.block);
+                (block, Some(reading))
+            }
+            None => (self.block, None),
+        };
         let args = || -> Vec<Value> {
             [
                 "GROUP",
@@ -405,7 +432,7 @@ impl<Env: Envelope> RedisSubscriber<Env> {
                 "COUNT",
                 &count.to_string(),
                 "BLOCK",
-                &duration_to_millis(self.block).to_string(),
+                &duration_to_millis(block).to_string(),
                 "CLAIM",
                 &duration_to_millis(min_idle).to_string(),
                 "STREAMS",
@@ -424,8 +451,9 @@ impl<Env: Envelope> RedisSubscriber<Env> {
             let command = CustomCommand::new_static(XREADGROUP, self.key.as_str(), true);
             client.custom_raw(command, args())
         })
-        .await
-        .map_err(RedisError::stream)?;
+        .await;
+        drop(reading);
+        let frame = frame.map_err(RedisError::stream)?;
         let claimed = claim::decode_reply(&frame, &self.key)?;
         Ok(Self::annotate_claimed(claimed))
     }
@@ -457,6 +485,15 @@ impl<Env: Envelope> RedisSubscriber<Env> {
         min_idle: Duration,
         count: u64,
     ) -> Result<Vec<Entry>, RedisError> {
+        // An entry that fell due may be behind the cursor. The scan still runs to its end first:
+        // started over at once, entries retried again and again would keep it from those after them.
+        if self
+            .hold
+            .as_ref()
+            .is_some_and(|HoldGuard(hold)| hold.take_due())
+        {
+            self.rescan |= self.cursor != RECLAIM_START;
+        }
         let client = self.reader.client();
         let (cursor, entries): (String, Vec<XReadValue<String, String, Vec<u8>>>) =
             redirect::once(|| {
@@ -473,6 +510,8 @@ impl<Env: Envelope> RedisSubscriber<Env> {
             .await
             .map_err(RedisError::stream)?;
         self.cursor = cursor;
+        let ended = self.cursor == RECLAIM_START;
+        let rescan = ended && mem::take(&mut self.rescan);
         // Nothing left to reclaim this pass: avoid a hot loop until more entries go stale.
         if entries.is_empty() {
             // In process the next fetch waits until an entry goes stale instead.
@@ -480,7 +519,13 @@ impl<Env: Envelope> RedisSubscriber<Env> {
             if self.tap.in_process() {
                 return Ok(Vec::new());
             }
-            tokio::time::sleep(self.block).await;
+            match &self.hold {
+                // Held entries stay pending, so the pending list is scanned to its end before the
+                // pause: a due one may be many pages away.
+                Some(_) if !ended || rescan => {}
+                Some(HoldGuard(hold)) => hold.pause(self.block).await,
+                None => tokio::time::sleep(self.block).await,
+            }
             return Ok(Vec::new());
         }
         self.enrich_reclaimed(entries).await

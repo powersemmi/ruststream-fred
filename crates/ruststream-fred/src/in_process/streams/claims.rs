@@ -540,7 +540,7 @@ mod tests {
             .expect("sha");
         // 1-2 was delivered once, so the count 9 is not its count.
         let renew = [
-            "EVALSHA", &sha, "1", key, GROUP, "a", "5000", "1-1", "1", "1-2", "9",
+            "EVALSHA", &sha, "1", key, GROUP, "a", "1-1", "1", "5000", "1-2", "9", "5000",
         ];
         assert_eq!(ids(redis.done(&renew).await), ["1-1"]);
         // A repeat changes nothing.
@@ -550,17 +550,17 @@ mod tests {
         assert!(rows[1].2 < 5000 && rows[1].3 == 1, "{rows:?}");
 
         let other = redis
-            .done(&["EVAL", RENEW_SCRIPT, "1", key, GROUP, "b", "0", "1-1", "1"])
+            .done(&["EVAL", RENEW_SCRIPT, "1", key, GROUP, "b", "1-1", "1", "0"])
             .await;
         assert_eq!(ids(other).len(), 0);
         assert_eq!(redis.pending(key).await[0].1, "a");
 
         let refusal = redis
-            .refusal(&["EVALSHA", &"0".repeat(40), "1", key, GROUP, "a", "0"])
+            .refusal(&["EVALSHA", &"0".repeat(40), "1", key, GROUP, "a"])
             .await;
         assert!(refusal.starts_with("NOSCRIPT"), "{refusal}");
         let refusal = redis
-            .refusal(&["EVALSHA", &sha, "1", key, "nobody", "a", "0", "1-1", "1"])
+            .refusal(&["EVALSHA", &sha, "1", key, "nobody", "a", "1-1", "1", "0"])
             .await;
         assert!(refusal.contains("NOGROUP"), "{refusal}");
     }
@@ -571,7 +571,7 @@ mod tests {
         redis.pending_at_a(key, &["1-1"]).await;
         let renew = async {
             sleep(MIN_IDLE / 2).await;
-            let renew = ["EVAL", RENEW_SCRIPT, "1", key, GROUP, "a", "0", "1-1", "1"];
+            let renew = ["EVAL", RENEW_SCRIPT, "1", key, GROUP, "a", "1-1", "1", "0"];
             assert_eq!(ids(redis.done(&renew).await), ["1-1"]);
         };
         let (claimed, ()) = tokio::join!(redis.blocked_claim(key), renew);
@@ -588,7 +588,7 @@ mod tests {
         let release = async {
             sleep(MIN_IDLE / 3).await;
             let due = MIN_IDLE.as_millis().to_string();
-            let release = ["EVAL", RENEW_SCRIPT, "1", key, GROUP, "a", &due, "1-1", "1"];
+            let release = ["EVAL", RENEW_SCRIPT, "1", key, GROUP, "a", "1-1", "1", &due];
             assert_eq!(ids(redis.done(&release).await), ["1-1"]);
         };
         let (claimed, ()) = tokio::join!(redis.blocked_claim(key), release);

@@ -45,7 +45,7 @@ They go first, then the `XACK`, in one pipeline.
 | --- | --- | --- |
 | `ack` | sent, before the settle | `XACK` |
 | `drop` | discarded | `XACK` |
-| `retry`, `retry_after` | discarded | the retry copy, then `XACK` |
+| `retry`, `retry_after` | discarded | the retry copy, then `XACK`; on `claiming` and `reclaim` the entry [stays pending](../components/acknowledgement/index.md#retries-by-subscription) |
 | unsettled | discarded | none: the entry stays pending |
 
 `accept` queues one push per line.
