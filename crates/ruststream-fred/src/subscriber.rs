@@ -6,7 +6,6 @@ use std::fmt::{Debug, Formatter};
 use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fred::clients::Client;
@@ -31,7 +30,7 @@ use crate::message::RedisMessage;
 use crate::pipeline::{Round, RoundMessage, StreamForm, Window};
 use crate::read_pause::ReadPause;
 use crate::redirect;
-use crate::seek::{EntryId, RedisGroupSeeker};
+use crate::seek::{EntryId, RedisGroupSeeker, Seeks, Selected, Stale};
 use crate::{error::RedisError, stream::ReadMode};
 
 /// One decoded stream entry: its id, its field map, and the server's delivery count where the read
@@ -47,6 +46,26 @@ struct Entry {
     delivered: Option<u64>,
     /// What a claim reported about the entry, which reaches a handler as headers.
     meta: Option<Meta>,
+}
+
+impl Entry {
+    /// Whether the entry came from the group's cursor, which a seek moves. One taken from the
+    /// pending list, delivered before, is not touched by it.
+    fn read_at_cursor(&self) -> bool {
+        self.delivered.is_none_or(|delivered| delivered <= 1)
+    }
+
+    /// Whether a seek left the entry behind. An id the server garbled is kept, for the delivery
+    /// to report.
+    fn is_stale(&self, stale: Stale) -> bool {
+        match stale {
+            Stale::Nothing => false,
+            Stale::Through(to) => {
+                self.read_at_cursor() && self.id.parse::<EntryId>().is_ok_and(|id| id <= to)
+            }
+            Stale::All => self.read_at_cursor(),
+        }
+    }
 }
 
 /// `XREADGROUP` reply shape parsed as nested arrays rather than maps: the RESP2 reply is an array of
@@ -114,12 +133,8 @@ pub struct RedisSubscriber<Env = RustStream> {
     buffer: VecDeque<Entry>,
     /// The wait before the next read while reads fail.
     pause: ReadPause,
-    /// Bumped by every [`RedisGroupSeeker`] minted off this subscription. Shared, because a seek
-    /// can land while this subscriber is parked in a blocking read.
-    generation: Arc<AtomicU64>,
-    /// The generation the buffered entries were selected under. A mismatch means a seek moved the
-    /// cursor after they were chosen, so they belong to the position the group left.
-    buffer_generation: u64,
+    /// The seeks the buffered entries were read beside, which decide what of them still stands.
+    selected: Selected,
     /// Minted once, when the subscription opens, and handed to every delivery so its context can
     /// carry the handle without building one per message.
     seeker: Arc<RedisGroupSeeker>,
@@ -158,13 +173,12 @@ impl<Env: Envelope> RedisSubscriber<Env> {
         tap: Tap,
         envelope: Env,
     ) -> Self {
-        let generation = Arc::new(AtomicU64::new(0));
         let seeker = Arc::new(
             RedisGroupSeeker::new(
                 Arc::clone(&connection),
                 key.as_str(),
                 group.as_str(),
-                Arc::clone(&generation),
+                Arc::new(Seeks::default()),
             )
             .with_hold(hold.clone()),
         );
@@ -182,8 +196,7 @@ impl<Env: Envelope> RedisSubscriber<Env> {
             rescan: false,
             buffer: VecDeque::new(),
             pause: ReadPause::default(),
-            generation,
-            buffer_generation: 0,
+            selected: Selected::new(0, 0),
             seeker,
             tap,
             envelope,
@@ -216,17 +229,21 @@ impl<Env: Envelope> RedisSubscriber<Env> {
         ))
     }
 
-    /// Drops entries selected before a seek moved the group cursor: they belong to the position
-    /// the group left, so delivering them would contradict the reposition. Returns how many it
-    /// dropped.
-    fn discard_stale(&mut self) -> usize {
-        let current = self.generation.load(Ordering::Acquire);
-        if self.buffer_generation == current {
+    /// Drops the buffered entries a seek left behind, waiting out one that is under way. Returns
+    /// how many it dropped.
+    async fn discard_stale(&mut self) -> usize {
+        let seeks = self.seeker.seeks();
+        // The claimed entries of a reclaiming subscription are no part of the cursor.
+        if self.buffer.is_empty()
+            || self.selected.is_clear_at(seeks.count())
+            || matches!(self.mode, ReadMode::Reclaim { .. })
+        {
             return 0;
         }
-        let dropped = self.buffer.len();
-        self.buffer.clear();
-        self.buffer_generation = current;
+        let stale = seeks.judge(&mut self.selected).await;
+        let held = self.buffer.len();
+        self.buffer.retain(|entry| !entry.is_stale(stale));
+        let dropped = held - self.buffer.len();
         #[cfg(feature = "testing")]
         self.tap.discard(dropped);
         dropped
@@ -264,7 +281,7 @@ impl<Env: Envelope> RedisSubscriber<Env> {
                 if let Some(failure) = window.take_failure() {
                     return Some((Err(failure), s));
                 }
-                window.discarded(s.discard_stale());
+                window.discarded(s.discard_stale().await);
                 if let Some(entry) = s.buffer.pop_front() {
                     let delivery = match s.message(entry) {
                         Ok(delivery) => delivery,
@@ -311,10 +328,9 @@ impl<Env: Envelope> RedisSubscriber<Env> {
             cfg.sweep_due(self.connection.pool(), &self.key, &self.envelope)
                 .await?;
         }
-        // Captured before the read, not after: a blocking read selects its entries against the
-        // cursor as it stood when the read started, so a seek that lands mid-read invalidates
-        // whatever comes back.
-        let selected_at = self.generation.load(Ordering::Acquire);
+        // Taken on both sides of the read: a seek anywhere in between may or may not have been
+        // run by the server before it.
+        let asked = self.seeker.seeks().count();
         let read = match self.mode.clone() {
             ReadMode::Fresh => self.fetch_fresh(count).await,
             ReadMode::Reclaim { min_idle } => self.fetch_reclaim(min_idle, count).await,
@@ -325,18 +341,13 @@ impl<Env: Envelope> RedisSubscriber<Env> {
             Err(err) if lost_group(&err) => return self.recreate_group().await,
             Err(err) => return Err(err),
         };
-        // Before the seek check: an entry dropped there was delivered to this consumer all the same.
+        let answered = self.seeker.seeks().count();
+        // Every entry, whatever a seek makes of it: all were delivered to this consumer.
         if let Some(HoldGuard(hold)) = &self.hold {
             hold.delivered(entries.iter().map(|entry| entry.id.as_str()))
                 .await;
         }
-        if selected_at != self.generation.load(Ordering::Acquire) {
-            // A seek overtook this read; drop its entries and let the caller read again.
-            #[cfg(feature = "testing")]
-            self.tap.discard(entries.len());
-            return Ok(());
-        }
-        self.buffer_generation = selected_at;
+        self.selected = Selected::new(asked, answered);
         self.buffer.extend(entries);
         Ok(())
     }
@@ -637,7 +648,7 @@ impl<Env: Envelope> RedisSubscriber<Env> {
                 if let Some(failure) = window.take_failure() {
                     return Some((Err(failure), (s, 0, None)));
                 }
-                window.discarded(s.discard_stale());
+                window.discarded(s.discard_stale().await);
                 if !s.buffer.is_empty() {
                     // The read already capped itself at `count`; the cap here is what keeps a batch
                     // within `size` when a re-entered subscription asks for a smaller one than the
@@ -670,7 +681,7 @@ impl<Env: Envelope> Subscriber for RedisSubscriber<Env> {
     fn stream(&mut self) -> impl Stream<Item = Result<Self::Message, Self::Error>> + Send + '_ {
         unfold(self, |s| async move {
             loop {
-                let _ = s.discard_stale();
+                let _ = s.discard_stale().await;
                 if let Some(entry) = s.buffer.pop_front() {
                     return Some((s.message(entry), s));
                 }
@@ -724,7 +735,7 @@ impl<Env: Envelope> BatchSubscriber for RedisSubscriber<Env> {
                     }
                     return Some((member, (s, left)));
                 }
-                let _ = s.discard_stale();
+                let _ = s.discard_stale().await;
                 if !s.buffer.is_empty() {
                     // The read already capped itself at `count`; the cap here is what keeps a batch
                     // within `size` when a re-entered subscription asks for a smaller one than the
@@ -737,5 +748,172 @@ impl<Env: Envelope> BatchSubscriber for RedisSubscriber<Env> {
                 }
             }
         }))
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests {
+    use std::pin::{Pin, pin};
+    use std::time::Duration;
+
+    use futures::{StreamExt, poll};
+    use ruststream::testing::InProcess;
+    use ruststream::{
+        IncomingMessage, OutgoingMessage, Publisher, Seekable, Seeker, Settle, Subscriber,
+    };
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::{ConnectedRedisBroker, RedisBroker, RedisGroupPosition, RedisStream};
+
+    const KEY: &str = "seeks";
+    const QUIET: Duration = Duration::from_millis(500);
+
+    async fn connected() -> ConnectedRedisBroker {
+        RedisBroker::standalone("redis://127.0.0.1:6379")
+            .connect_in_process()
+            .await
+            .expect("connect")
+    }
+
+    async fn subscribe(broker: &ConnectedRedisBroker) -> RedisSubscriber {
+        broker
+            .subscribe(RedisStream::new(KEY).group("workers"))
+            .await
+            .expect("subscribe")
+    }
+
+    async fn publish(broker: &ConnectedRedisBroker, payload: &str) {
+        broker
+            .publisher()
+            .publish(OutgoingMessage::new(KEY, payload.as_bytes()), None)
+            .await
+            .expect("publish");
+    }
+
+    /// The next payload, acknowledged; `None` once the subscription stays quiet.
+    async fn next<S>(stream: &mut Pin<&mut S>) -> Option<String>
+    where
+        S: Stream<Item = Result<RedisMessage, RedisError>>,
+    {
+        let message = timeout(QUIET, stream.next())
+            .await
+            .ok()??
+            .expect("delivery");
+        let payload = String::from_utf8_lossy(message.payload()).into_owned();
+        message.ack().await.expect("ack");
+        Some(payload)
+    }
+
+    async fn rest<S>(stream: &mut Pin<&mut S>) -> Vec<String>
+    where
+        S: Stream<Item = Result<RedisMessage, RedisError>>,
+    {
+        let mut seen = Vec::new();
+        while let Some(payload) = next(stream).await {
+            seen.push(payload);
+        }
+        seen
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_the_server_runs_beside_a_seek_loses_nothing() {
+        let broker = connected().await;
+        let mut sub = subscribe(&broker).await;
+        let seeker = sub.seeker();
+        publish(&broker, "a").await;
+        let mut stream = pin!(sub.stream());
+        assert_eq!(next(&mut stream).await.as_deref(), Some("a"));
+        publish(&broker, "b").await;
+
+        // The move goes to the server first and the read after it, and the read is answered
+        // before the seek has returned.
+        let mut moving = pin!(seeker.seek(RedisGroupPosition::beginning()));
+        assert!(poll!(&mut moving).is_pending());
+        let mut read = pin!(stream.next());
+        assert!(poll!(&mut read).is_pending());
+        moving.await.expect("seek");
+
+        let head = timeout(QUIET, read)
+            .await
+            .expect("the read is answered")
+            .expect("open")
+            .expect("delivery");
+        assert_eq!(head.payload(), b"a");
+        head.ack().await.expect("ack");
+        assert_eq!(rest(&mut stream).await, ["b"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_forward_drops_what_was_read_before_it() {
+        let broker = connected().await;
+        let mut sub = subscribe(&broker).await;
+        let seeker = sub.seeker();
+        for payload in ["a", "b", "c"] {
+            publish(&broker, payload).await;
+        }
+        let mut stream = pin!(sub.stream());
+        assert_eq!(next(&mut stream).await.as_deref(), Some("a"));
+        seeker.seek(RedisGroupPosition::end()).await.expect("seek");
+        publish(&broker, "d").await;
+        assert_eq!(rest(&mut stream).await, ["d"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_seek_drops_nothing() {
+        let broker = connected().await;
+        let mut sub = subscribe(&broker).await;
+        let seeker = sub.seeker();
+        for payload in ["a", "b", "c"] {
+            publish(&broker, payload).await;
+        }
+        let mut stream = pin!(sub.stream());
+        assert_eq!(next(&mut stream).await.as_deref(), Some("a"));
+        for command in ["XREVRANGE", "XGROUP"] {
+            broker.in_process("refuse").refuse(command, 1);
+            seeker
+                .seek(RedisGroupPosition::end())
+                .await
+                .expect_err("refused");
+        }
+        assert_eq!(rest(&mut stream).await, ["b", "c"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_seek_drops_nothing_and_leaves_no_wait() {
+        let broker = connected().await;
+        let mut sub = subscribe(&broker).await;
+        let seeker = sub.seeker();
+        for payload in ["a", "b", "c"] {
+            publish(&broker, payload).await;
+        }
+        let mut stream = pin!(sub.stream());
+        assert_eq!(next(&mut stream).await.as_deref(), Some("a"));
+        {
+            let mut moving =
+                pin!(seeker.seek(RedisGroupPosition::after(EntryId::new(u64::MAX, 0))));
+            assert!(poll!(&mut moving).is_pending());
+        }
+        assert_eq!(rest(&mut stream).await, ["b", "c"]);
+    }
+
+    #[test]
+    fn a_seek_leaves_claimed_entries_alone() {
+        let entry = |delivered| Entry {
+            id: "5-0".to_owned(),
+            fields: HashMap::new(),
+            delivered,
+            meta: None,
+        };
+        for stale in [Stale::All, Stale::Through(EntryId::new(9, 0))] {
+            assert!(entry(None).is_stale(stale), "a new entry");
+            assert!(
+                entry(Some(1)).is_stale(stale),
+                "a new entry of a claiming read"
+            );
+            assert!(!entry(Some(2)).is_stale(stale), "a claimed entry");
+        }
+        assert!(!entry(None).is_stale(Stale::Through(EntryId::new(4, 9))));
+        assert!(entry(None).is_stale(Stale::Through(EntryId::new(5, 0))));
     }
 }

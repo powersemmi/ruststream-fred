@@ -8,7 +8,6 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::error::Error;
-use std::panic::{self, AssertUnwindSafe};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,7 +16,7 @@ use std::time::{Duration, Instant};
 use fred::clients::Pool;
 use fred::interfaces::{ClientLike, KeysInterface, SortedSetsInterface, StreamsInterface};
 use fred::types::{ClusterHash, CustomCommand, Value};
-use futures::{FutureExt, Stream, StreamExt};
+use futures::{Stream, StreamExt};
 use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::testing::{InProcess, TestApp};
 use ruststream::{
@@ -34,6 +33,7 @@ use tokio::runtime::Handle;
 use tokio::time::timeout;
 
 use crate::live;
+use crate::live::acl::{acl, with_user};
 use crate::live::cluster::{command, moving};
 use crate::live::log::Log;
 use crate::live::proxy::Proxy;
@@ -598,8 +598,8 @@ async fn replayed(
 async fn overdue(order: &Overdue, ctx: &mut Context<'_, StreamContext, Replays>) -> HandlerOutcome {
     if order.rewind {
         if !ctx.state().rewound() {
-            // Moved as another instance moves it: `seek` also drops what a read beside this
-            // handler selected before it returned.
+            // Moved as another instance moves it, which leaves what this subscription's own
+            // reads hold as it is.
             let pool = ctx.context(keys::FredPool);
             let _: () = pool
                 .xgroup_setid("hold.overdue", "workers", "0")
@@ -1064,41 +1064,6 @@ async fn live_many_held_entries_share_their_renewals() -> Result<(), Box<dyn Err
     drop(subscriber);
     broker.shutdown().await?;
     assert!(stopping.elapsed() < Duration::from_secs(1));
-    Ok(())
-}
-
-/// Sends `ACL <args>`.
-async fn acl(admin: &ConnectedRedisBroker, args: &[&str]) -> Result<(), Box<dyn Error>> {
-    let command = CustomCommand::new_static("ACL", ClusterHash::Random, false);
-    let _: Value = admin.pool_handle()?.custom(command, args.to_vec()).await?;
-    Ok(())
-}
-
-/// Runs `body` with `user` on the server, allowed `+@all` and then `rules`, and takes the user
-/// away, after a panic too.
-async fn with_user<F>(url: &str, user: &str, rules: &[&str], body: F) -> Result<(), Box<dyn Error>>
-where
-    F: AsyncFnOnce(ConnectedRedisBroker, &ConnectedRedisBroker),
-{
-    let admin = connect(url).await?;
-    let mut setup = vec![
-        "SETUSER", user, "reset", "on", ">secret", "~*", "&*", "+@all",
-    ];
-    setup.extend_from_slice(rules);
-    acl(&admin, &setup).await?;
-    let ran = AssertUnwindSafe(async {
-        let broker = RedisBroker::standalone(url)
-            .credentials(user, "secret")
-            .connect()
-            .await
-            .expect("connect as the user");
-        body(broker, &admin).await;
-    })
-    .catch_unwind()
-    .await;
-    acl(&admin, &["DELUSER", user]).await?;
-    ran.unwrap_or_else(|failed| panic::resume_unwind(failed));
-    admin.shutdown().await?;
     Ok(())
 }
 
