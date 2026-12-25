@@ -8,10 +8,12 @@ use fred::clients::Pool;
 use fred::interfaces::StreamsInterface;
 use ruststream::{AckError, HeaderMap, IncomingMessage, Partitioned, Positioned, Settle};
 
+use crate::connection::pick;
 use crate::delay::DelayConfig;
 use crate::envelope::{EntryBody, Envelope, RustStream};
 use crate::error::RedisError;
 use crate::loopback::InFlight;
+use crate::redirect;
 use crate::seek::{EntryId, RedisGroupPosition, RedisGroupSeeker};
 use crate::stream::RequeueMode;
 
@@ -299,28 +301,41 @@ async fn republish<Env: Envelope>(
     handle: &AckHandle,
     body: &EntryBody<Env>,
 ) -> Result<(), AckError> {
-    let fields = body
-        .envelope()
-        .seal_entry(body.payload().to_vec(), body.headers(&handle.key))
-        .map_err(|err| AckError::Broker(Box::new(RedisError::seal(&handle.key, err))))?;
-    let _: String = handle
-        .pool
-        .xadd(handle.key.as_str(), false, None::<()>, "*", fields)
-        .await
-        .map_err(broker_err)?;
+    let seal = || {
+        body.envelope()
+            .seal_entry(body.payload().to_vec(), body.headers(&handle.key))
+            .map_err(|err| AckError::Broker(Box::new(RedisError::seal(&handle.key, err))))
+    };
+    let client = pick(&handle.pool);
+    let first: Result<(), _> = client
+        .xadd(handle.key.as_str(), false, None::<()>, "*", seal()?)
+        .await;
+    let fields = match &first {
+        Err(err) if redirect::refused(err) => Some(seal()?),
+        _ => None,
+    };
+    if let Some(fields) = fields {
+        client
+            .xadd::<(), _, _, _, _>(handle.key.as_str(), false, None::<()>, "*", fields)
+            .await
+            .map_err(broker_err)?;
+    } else {
+        first.map_err(broker_err)?;
+    }
     Ok(())
 }
 
 async fn xack(handle: &AckHandle) -> Result<(), AckError> {
-    let _: i64 = handle
-        .pool
-        .xack(
+    let client = pick(&handle.pool);
+    redirect::once(|| {
+        client.xack::<(), _, _, _>(
             handle.key.as_str(),
             handle.group.as_str(),
             handle.id.as_str(),
         )
-        .await
-        .map_err(broker_err)?;
+    })
+    .await
+    .map_err(broker_err)?;
     Ok(())
 }
 

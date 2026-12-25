@@ -16,8 +16,9 @@ use fred::clients::Pool;
 use fred::interfaces::StreamsInterface;
 use ruststream::{AckError, Seeker};
 
-use crate::connection::Connection;
+use crate::connection::{Connection, pick};
 use crate::error::RedisError;
+use crate::redirect;
 
 /// A Redis Streams entry id: the `<milliseconds>-<sequence>` pair the server assigns to every
 /// entry.
@@ -439,11 +440,12 @@ impl Seeker for RedisGroupSeeker {
     /// command fails, and [`RedisError::ShutDown`] once the broker was shut down.
     async fn seek(&self, to: RedisGroupPosition) -> Result<(), RedisError> {
         self.connection.ensure_open()?;
-        let _: String = self
-            .pool
-            .xgroup_setid(&*self.key, &*self.group, to.as_xid())
-            .await
-            .map_err(RedisError::stream)?;
+        let client = pick(&self.pool);
+        redirect::once(|| {
+            client.xgroup_setid::<(), _, _, _>(&*self.key, &*self.group, to.as_xid())
+        })
+        .await
+        .map_err(RedisError::stream)?;
         // Bumped after the cursor moved, so a reader that observes the new generation is
         // guaranteed to read under the new cursor.
         self.generation.fetch_add(1, Ordering::Release);

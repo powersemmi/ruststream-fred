@@ -17,6 +17,7 @@ mod message;
 mod partition;
 mod publisher;
 mod recovery;
+mod redirect;
 mod route;
 mod seek;
 mod settings;
@@ -32,6 +33,9 @@ pub mod prelude;
 // mount site names the policy by the same word whichever form it is on; the types they hold stay
 // re-exported at the crate root as well, for a file that mixes forms.
 pub mod list;
+#[cfg(all(test, feature = "testing"))]
+#[path = "../tests/live/cluster.rs"]
+mod live_cluster;
 pub mod pipeline;
 pub mod pubsub;
 pub mod stream;

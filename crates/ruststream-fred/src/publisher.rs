@@ -18,6 +18,7 @@ use ruststream::{
 use tracing::warn;
 
 use crate::broker::{ConnectedRedisBroker, RedisCore};
+use crate::connection::pick;
 use crate::envelope::{Envelope, EnvelopeChoice, Inherited, RustStream};
 use crate::error::RedisError;
 use crate::list::push;
@@ -45,7 +46,7 @@ async fn flush_block(core: &RedisCore, buffered: Vec<Buffered>) -> Result<(), Re
         return Ok(());
     }
     let pool = core.pool()?;
-    let txn = pool.next().multi();
+    let txn = pick(&pool).multi();
     for (key, fields) in buffered {
         // Queued client-side by `fred`; the whole block travels on one connection at `exec`.
         let _: () = txn
@@ -461,6 +462,24 @@ impl<Env: Envelope> RedisDefaultPublisher<Env> {
     }
 }
 
+impl<Env: Envelope> RedisDefaultPublisher<Env> {
+    /// The body of a list entry or a channel message, sealed again for a second send.
+    fn reseal(
+        &self,
+        key: &str,
+        payload: &[u8],
+        headers: &HeaderMap,
+    ) -> Result<Vec<u8>, RedisError> {
+        match self.core.routes().route(key) {
+            Route::List { framing } => Ok(framing.seal(&self.envelope, key, payload, headers)?),
+            Route::Channel { framing, .. } => {
+                Ok(framing.seal(&self.envelope, key, payload, headers)?)
+            }
+            Route::Stream { .. } => unreachable!("a stream entry is not sent again"),
+        }
+    }
+}
+
 impl<Env: Envelope> Publisher for RedisDefaultPublisher<Env> {
     /// As on [`RedisPublisher`]: a name nothing reads is a stream, whose `XADD` keeps the body.
     type Payload = Take;
@@ -489,12 +508,12 @@ impl<Env: Envelope> Publisher for RedisDefaultPublisher<Env> {
                 Err(error) => return Err(PublishMessageError::with_message(error, msg)),
             },
         };
-        let (key, payload, headers) = msg.into_parts();
+        let (key, mut payload, headers) = msg.into_parts();
         let headers = resolved_headers(headers, options);
         let own = &self.envelope;
         let sealed = match self.core.routes().route(key) {
             Route::Stream { framing } => framing
-                .seal_entry(own, key, Vec::from(payload), &headers)
+                .seal_entry(own, key, Vec::from(std::mem::take(&mut payload)), &headers)
                 .map(Sealed::Entry),
             Route::List { framing } => framing.seal(own, key, &payload, &headers).map(Sealed::List),
             Route::Channel { mode, framing } => framing
@@ -512,8 +531,14 @@ impl<Env: Envelope> Publisher for RedisDefaultPublisher<Env> {
             .map_err(RedisError::publish),
             Via::Direct(pool) => match sealed {
                 Sealed::Entry(fields) => append(&pool, key, fields).await,
-                Sealed::List(body) => push(&pool, None, key, body).await,
-                Sealed::Channel(mode, body) => send(&pool, mode, key, body).await,
+                Sealed::List(body) => {
+                    let reseal = || self.reseal(key, &payload, &headers);
+                    push(&pool, None, key, body, reseal).await
+                }
+                Sealed::Channel(mode, body) => {
+                    let reseal = || self.reseal(key, &payload, &headers);
+                    send(&pool, mode, key, body, reseal).await
+                }
             },
         };
         Ok(sent?)
