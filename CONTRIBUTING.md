@@ -52,8 +52,8 @@ just ci             # check and test, plus codespell, cargo deny and zizmor
 ```
 
 `just test` runs the suite in process; the live tests skip themselves there. `just test-brokers`
-starts the Compose stand, runs the whole suite against it with the live tests required, and stops
-the stand.
+starts the Compose stand, runs the whole suite against it with the live tests required, runs the
+integration suites again without the `testing` feature, and stops the stand.
 
 The `redis-stream`, `redis-pubsub` and `redis-list` scaffolds under `templates/` are rendered and
 compiled by CI's lint job whenever they or the crate change, patched to this branch and to the

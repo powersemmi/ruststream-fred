@@ -13,6 +13,8 @@
 use std::error::Error;
 use std::time::Duration;
 
+use fred::interfaces::KeysInterface;
+use ruststream::ConnectedBroker;
 use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::testing::TestApp;
 use ruststream_fred::prelude::*;
@@ -143,6 +145,22 @@ async fn a_service_confirms_retries_and_hears_its_announcements(
     Ok(())
 }
 
+/// Deletes what the service keeps on the server. A run that was killed leaves its streams and a
+/// parked retry behind, and the next one would be delivered them as its own.
+async fn clear_keys(url: &str) -> Result<(), Box<dyn Error>> {
+    let broker = RedisBroker::standalone(url).connect().await?;
+    let keys = vec![
+        "both.orders",
+        "both.confirmations",
+        "both.invoices",
+        "both.invoices.delayed",
+        "both.announcements",
+    ];
+    let _: i64 = broker.pool_handle()?.del(keys).await?;
+    broker.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn in_process() -> Result<(), Box<dyn Error>> {
     a_service_confirms_retries_and_hears_its_announcements(
@@ -156,6 +174,7 @@ async fn live() -> Result<(), Box<dyn Error>> {
     let Some(url) = live::url("REDIS_TEST_URL") else {
         return Ok(());
     };
+    clear_keys(&url).await?;
     a_service_confirms_retries_and_hears_its_announcements(TestApp::start_live(app(&url)).await?)
         .await
 }

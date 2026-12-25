@@ -41,13 +41,16 @@ test-brokers: brokers-up
     #!/usr/bin/env bash
     set -euo pipefail
     trap 'just brokers-down' EXIT
-    REDIS_TEST_URL=redis://127.0.0.1:6379 \
-    REDIS_84_TEST_URL=redis://127.0.0.1:6386 \
-    REDIS_AUTH_TEST_URL=redis://127.0.0.1:6385 \
-    REDIS_CLUSTER_TEST_URL=127.0.0.1:7000 \
-    REDIS_SENTINEL_TEST_URL=127.0.0.1:26379 \
-    RUSTSTREAM_REQUIRE_LIVE=1 \
-        cargo test --workspace --all-features --tests -- --test-threads=1
+    export REDIS_TEST_URL=redis://127.0.0.1:6379
+    export REDIS_84_TEST_URL=redis://127.0.0.1:6386
+    export REDIS_AUTH_TEST_URL=redis://127.0.0.1:6385
+    export REDIS_CLUSTER_TEST_URL=127.0.0.1:7000
+    export REDIS_SENTINEL_TEST_URL=127.0.0.1:26379
+    export RUSTSTREAM_REQUIRE_LIVE=1
+    cargo test --workspace --all-features --tests -- --test-threads=1
+    # The build a service ships, without the `testing` feature.
+    cargo test -p ruststream-fred --features json --test suite -- \
+        --test-threads=1 integration_fred:: integration_claiming:: integration_pubsub::
 
 # What this crate costs over the `fred` client it wraps: each scenario run as a RustStream service
 # and as a hand-written loop, against the standalone server in the compose stand. On demand only -
