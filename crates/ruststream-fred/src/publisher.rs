@@ -19,7 +19,7 @@ use tracing::warn;
 
 use crate::broker::{ConnectedRedisBroker, RedisCore};
 use crate::connection::pick;
-use crate::envelope::{Envelope, EnvelopeChoice, Inherited, RustStream};
+use crate::envelope::{Envelope, EnvelopeChoice, Framing, Inherited, RustStream};
 use crate::error::RedisError;
 use crate::list::push;
 use crate::partition::{RedisPublishOptions, resolved_headers};
@@ -462,24 +462,6 @@ impl<Env: Envelope> RedisDefaultPublisher<Env> {
     }
 }
 
-impl<Env: Envelope> RedisDefaultPublisher<Env> {
-    /// The body of a list entry or a channel message, sealed again for a second send.
-    fn reseal(
-        &self,
-        key: &str,
-        payload: &[u8],
-        headers: &HeaderMap,
-    ) -> Result<Vec<u8>, RedisError> {
-        match self.core.routes().route(key) {
-            Route::List { framing } => Ok(framing.seal(&self.envelope, key, payload, headers)?),
-            Route::Channel { framing, .. } => {
-                Ok(framing.seal(&self.envelope, key, payload, headers)?)
-            }
-            Route::Stream { .. } => unreachable!("a stream entry is not sent again"),
-        }
-    }
-}
-
 impl<Env: Envelope> Publisher for RedisDefaultPublisher<Env> {
     /// As on [`RedisPublisher`]: a name nothing reads is a stream, whose `XADD` keeps the body.
     type Payload = Take;
@@ -515,28 +497,30 @@ impl<Env: Envelope> Publisher for RedisDefaultPublisher<Env> {
             Route::Stream { framing } => framing
                 .seal_entry(own, key, Vec::from(std::mem::take(&mut payload)), &headers)
                 .map(Sealed::Entry),
-            Route::List { framing } => framing.seal(own, key, &payload, &headers).map(Sealed::List),
+            Route::List { framing } => framing
+                .seal(own, key, &payload, &headers)
+                .map(|body| Sealed::List(framing, body)),
             Route::Channel { mode, framing } => framing
                 .seal(own, key, &payload, &headers)
-                .map(|body| Sealed::Channel(mode, body)),
+                .map(|body| Sealed::Channel(mode, framing, body)),
         }?;
         let sent = match via {
             Via::Round(round) => match sealed {
                 Sealed::Entry(fields) => round.xadd(key, fields).await,
-                Sealed::List(body) => round.lpush(key, body, None).await,
-                Sealed::Channel(mode, body) => {
+                Sealed::List(_, body) => round.lpush(key, body, None).await,
+                Sealed::Channel(mode, _, body) => {
                     round.publish(key, body, mode == PubSubMode::Sharded).await
                 }
             }
             .map_err(RedisError::publish),
             Via::Direct(pool) => match sealed {
                 Sealed::Entry(fields) => append(&pool, key, fields).await,
-                Sealed::List(body) => {
-                    let reseal = || self.reseal(key, &payload, &headers);
+                Sealed::List(framing, body) => {
+                    let reseal = || framing.seal(own, key, &payload, &headers);
                     push(&pool, None, key, body, reseal).await
                 }
-                Sealed::Channel(mode, body) => {
-                    let reseal = || self.reseal(key, &payload, &headers);
+                Sealed::Channel(mode, framing, body) => {
+                    let reseal = || framing.seal(own, key, &payload, &headers);
                     send(&pool, mode, key, body, reseal).await
                 }
             },
@@ -552,11 +536,12 @@ enum Via {
 }
 
 /// A message the default publisher wrote in the envelope of the name's route, ready for the
-/// command of its family.
+/// command of its family. A body that may be sent twice keeps the framing to seal it again: the
+/// table may no longer hold the route by then, as when the subscription failed to open.
 enum Sealed {
     Entry(Vec<(String, Vec<u8>)>),
-    List(Vec<u8>),
-    Channel(PubSubMode, Vec<u8>),
+    List(Framing, Vec<u8>),
+    Channel(PubSubMode, Framing, Vec<u8>),
 }
 
 /// Whether the call site asked this message to join the round of the delivery being handled.

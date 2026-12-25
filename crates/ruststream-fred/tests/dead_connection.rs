@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
+use fred::clients::Pool;
 use fred::interfaces::{ClientLike, KeysInterface};
+use fred::types::config::{Config, PerformanceConfig, ReconnectPolicy};
 use futures::StreamExt;
 use ruststream::{Broker, ConnectedBroker, Settle, Subscriber, SubscriptionSource};
 use ruststream_fred::prelude::*;
@@ -104,4 +106,30 @@ async fn settlements_and_publishes_go_on_beside_a_dead_connection() {
         .await
         .expect("shutdown answered")
         .expect("shutdown");
+}
+
+/// A command that times out answers a pipeline once, not once per command: the publish that arms
+/// the queue's expiry fails with an error, as every other publish does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_publish_with_a_ttl_fails_when_its_command_times_out() {
+    let Some(url) = live::url("REDIS_TEST_URL") else {
+        return;
+    };
+    let proxy = Proxy::start(&url).await;
+    let performance = PerformanceConfig {
+        default_command_timeout: Duration::from_millis(200),
+        ..PerformanceConfig::default()
+    };
+    let config = Config::from_url(&proxy.url()).expect("url");
+    let reconnect = ReconnectPolicy::new_constant(0, 50);
+    let pool = Pool::new(config, Some(performance), None, Some(reconnect), 1).expect("pool");
+    let broker = Broker::connect(RedisBroker::from_pool(pool))
+        .await
+        .expect("connect");
+    let out = broker.list_publisher(RedisListPublish::new().ttl(Duration::from_mins(1)));
+    proxy.cut(0);
+    let note = Note { n: 1 };
+    let sent = out.message(&note).to("dead-connection.ttl").publish();
+    let answer = timeout(PATIENCE, sent).await.expect("answered");
+    assert!(answer.is_err(), "nothing reached the server");
 }
