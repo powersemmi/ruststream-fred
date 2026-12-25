@@ -179,6 +179,15 @@ impl State {
                     _ => Vec::new(),
                 }))
             }
+            "LPOS" => {
+                let key = args.bytes()?;
+                let value = args.bytes()?;
+                args.done()?;
+                let list = self.keys.list(&key, now)?;
+                Ok(list
+                    .and_then(|list| list.iter().position(|entry| *entry == value))
+                    .map_or(Value::Null, int))
+            }
             "LINDEX" => {
                 let key = args.bytes()?;
                 let index = args.int()?;

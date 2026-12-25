@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fred::clients::Pool;
-use fred::interfaces::{ClientLike, KeysInterface, ListInterface, StreamsInterface};
+use fred::interfaces::{
+    ClientLike, KeysInterface, ListInterface, SortedSetsInterface, StreamsInterface,
+};
 use fred::types::InfoKind;
 use fred::types::Value;
 use fred::types::config::Config;
@@ -1604,6 +1606,38 @@ async fn list_recovery_ttl_arms_an_expiry_on_the_tracking_key() {
         drop(stream);
     }
 
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// A claim the recovery set still tracks after its value left the processing list was settled: the
+/// sweep drops it and sends nothing again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_drops_a_claim_whose_value_is_gone() {
+    let Some(url) = env("REDIS_TEST_URL") else {
+        return;
+    };
+    let broker = standalone(url).await;
+    let key = unique_key("swept_settled");
+    let zset = format!("{key}.inflight");
+    let pool = broker.pool_handle().expect("live pool").clone();
+    // A claim made long ago: its salt and the value it claimed.
+    let _: i64 = pool
+        .zadd(&zset, None, None, false, false, (0.0, "000000000000done"))
+        .await
+        .expect("zadd");
+
+    let def = RedisList::new(&key)
+        .reliable()
+        .min_idle(Duration::from_millis(1))
+        .recovery_zset(&zset)
+        .block(SHORT_BLOCK);
+    let mut sub = broker.subscribe_list(def).await.expect("subscribe");
+    let mut stream = Box::pin(sub.stream());
+    none_within(&mut stream, "a settled claim").await;
+
+    let tracked: i64 = pool.zcard(&zset).await.expect("zcard");
+    assert_eq!(tracked, 0, "the stale claim is dropped");
+    drop(stream);
     broker.shutdown().await.expect("shutdown");
 }
 

@@ -21,12 +21,13 @@ use tracing::warn;
 use crate::batch::{Member, ReadBatches};
 use crate::broker::ensure_group;
 use crate::claim::{self, ClaimedEntry};
-use crate::connection::{Connection, ReadConnection};
+use crate::connection::{Connection, ReadConnection, pick};
 use crate::delay::DelayConfig;
 use crate::envelope::{EntryBody, Envelope, Meta, RustStream};
 use crate::loopback::Tap;
 use crate::message::RedisMessage;
 use crate::pipeline::{Round, RoundMessage, StreamForm, Window};
+use crate::redirect;
 use crate::seek::{EntryId, RedisGroupSeeker};
 use crate::{error::RedisError, stream::ReadMode};
 
@@ -228,7 +229,7 @@ impl<Env: Envelope> RedisSubscriber<Env> {
 
     /// The window's client: a connection of the pool, where no read blocks.
     pub(crate) fn round_client(&self) -> Client {
-        self.connection.pool().next().clone()
+        pick(self.connection.pool()).clone()
     }
 
     /// Yields one delivery per entry, each with a slot in `window`, and reports a failed flush of
@@ -333,10 +334,9 @@ impl<Env: Envelope> RedisSubscriber<Env> {
     }
 
     async fn fetch_fresh(&self, count: u64) -> Result<Vec<Entry>, RedisError> {
-        let resp: RawStreams = self
-            .reader
-            .client()
-            .xreadgroup(
+        let client = self.reader.client();
+        let resp: RawStreams = redirect::once(|| {
+            client.xreadgroup(
                 self.group.as_str(),
                 self.consumer.as_str(),
                 Some(count),
@@ -345,8 +345,9 @@ impl<Env: Envelope> RedisSubscriber<Env> {
                 self.key.as_str(),
                 ">",
             )
-            .await
-            .map_err(RedisError::stream)?;
+        })
+        .await
+        .map_err(RedisError::stream)?;
         let entries = resp
             .into_iter()
             .find(|(key, _)| key == &self.key)
@@ -379,32 +380,37 @@ impl<Env: Envelope> RedisSubscriber<Env> {
     ) -> Result<Vec<Entry>, RedisError> {
         // The key is hashed into the command's cluster slot: it is not the first argument, so the
         // default "hash the first key" policy would route the read by the group name.
-        let command = CustomCommand::new_static(XREADGROUP, self.key.as_str(), true);
-        // Every argument goes as a string, which is what a Redis command is on the wire.
-        let args: Vec<Value> = [
-            "GROUP",
-            self.group.as_str(),
-            self.consumer.as_str(),
-            "COUNT",
-            &count.to_string(),
-            "BLOCK",
-            &duration_to_millis(self.block).to_string(),
-            "CLAIM",
-            &duration_to_millis(min_idle).to_string(),
-            "STREAMS",
-            self.key.as_str(),
-            ">",
-        ]
-        .into_iter()
-        .map(Value::from)
-        .collect();
+        // Every argument goes as a string, which is what a Redis command is on the wire. The
+        // client takes them with the command, so a repeat builds its own.
+        let args = || -> Vec<Value> {
+            [
+                "GROUP",
+                self.group.as_str(),
+                self.consumer.as_str(),
+                "COUNT",
+                &count.to_string(),
+                "BLOCK",
+                &duration_to_millis(self.block).to_string(),
+                "CLAIM",
+                &duration_to_millis(min_idle).to_string(),
+                "STREAMS",
+                self.key.as_str(),
+                ">",
+            ]
+            .into_iter()
+            .map(Value::from)
+            .collect()
+        };
 
-        let frame = self
-            .reader
-            .client()
-            .custom_raw(command, args)
-            .await
-            .map_err(RedisError::stream)?;
+        let client = self.reader.client();
+        let frame = redirect::once(|| {
+            // The key is hashed into the command's cluster slot: it is not the first argument, so
+            // the default "hash the first key" policy would route the read by the group name.
+            let command = CustomCommand::new_static(XREADGROUP, self.key.as_str(), true);
+            client.custom_raw(command, args())
+        })
+        .await
+        .map_err(RedisError::stream)?;
         let claimed = claim::decode_reply(&frame, &self.key)?;
         Ok(Self::annotate_claimed(claimed))
     }
@@ -436,18 +442,19 @@ impl<Env: Envelope> RedisSubscriber<Env> {
         min_idle: Duration,
         count: u64,
     ) -> Result<Vec<Entry>, RedisError> {
-        let (cursor, entries): (String, Vec<XReadValue<String, String, Vec<u8>>>) = self
-            .reader
-            .client()
-            .xautoclaim_values(
-                self.key.as_str(),
-                self.group.as_str(),
-                self.consumer.as_str(),
-                duration_to_millis(min_idle),
-                self.cursor.as_str(),
-                Some(count),
-                false,
-            )
+        let client = self.reader.client();
+        let (cursor, entries): (String, Vec<XReadValue<String, String, Vec<u8>>>) =
+            redirect::once(|| {
+                client.xautoclaim_values(
+                    self.key.as_str(),
+                    self.group.as_str(),
+                    self.consumer.as_str(),
+                    duration_to_millis(min_idle),
+                    self.cursor.as_str(),
+                    Some(count),
+                    false,
+                )
+            })
             .await
             .map_err(RedisError::stream)?;
         self.cursor = cursor;
@@ -494,16 +501,16 @@ impl<Env: Envelope> RedisSubscriber<Env> {
     /// Maps each of this consumer's pending entry IDs to its `(idle_ms, delivery_count)` via
     /// extended `XPENDING`, which - unlike `XAUTOCLAIM` - reports the native delivery count.
     async fn pending_meta(&self, limit: u64) -> Result<HashMap<String, (u64, u64)>, RedisError> {
-        let rows: Vec<(String, String, u64, u64)> = self
-            .reader
-            .client()
-            .xpending(
+        let client = self.reader.client();
+        let rows: Vec<(String, String, u64, u64)> = redirect::once(|| {
+            client.xpending(
                 self.key.as_str(),
                 self.group.as_str(),
                 (0_u64, "-", "+", limit, self.consumer.as_str()),
             )
-            .await
-            .map_err(RedisError::stream)?;
+        })
+        .await
+        .map_err(RedisError::stream)?;
         Ok(rows
             .into_iter()
             .map(|(id, _consumer, idle, count)| (id, (idle, count)))

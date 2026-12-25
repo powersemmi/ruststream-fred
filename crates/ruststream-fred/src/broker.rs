@@ -20,7 +20,9 @@ use fred::types::config::CredentialProvider;
     feature = "tls-native-tls"
 ))]
 use fred::types::config::TlsConfig;
-use fred::types::config::{Config, PerformanceConfig, ReconnectPolicy, ServerConfig};
+use fred::types::config::{
+    Config, ConnectionConfig, PerformanceConfig, ReconnectPolicy, ServerConfig,
+};
 use fred::types::{ClientState, ClusterHash, CustomCommand, Message, Value, Version};
 use fred::util::redis_keyslot;
 #[cfg(feature = "testing")]
@@ -30,9 +32,10 @@ use ruststream::{AddressedCopies, Broker, ConnectedBroker, DescribeServer, Serve
 use ruststream::{OutgoingMessage, RawMessage};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::Receiver;
+use tracing::warn;
 
 use crate::address::{Address, redacted};
-use crate::connection::{Closing, Connection, ReadConnection};
+use crate::connection::{Closing, Connection, ReadConnection, pick};
 use crate::delay::DelayConfig;
 #[cfg(all(
     feature = "testing",
@@ -46,6 +49,7 @@ use crate::envelope::{FastStream, NoOp};
 use crate::in_process::{self, Subscription, Write};
 use crate::loopback::{Loopback, Tap};
 use crate::recovery::RecoveryConfig;
+use crate::redirect;
 #[cfg(all(feature = "testing", feature = "cbor"))]
 use ruststream::codec::CborCodec;
 #[cfg(all(feature = "testing", feature = "json"))]
@@ -846,6 +850,20 @@ impl<Env: Envelope> RedisBroker<Env> {
     }
 }
 
+/// The connection settings of every client this crate builds: none of them follows a cluster
+/// redirect, so a command the server redirects fails to its caller.
+///
+/// `fred` answers an `ASK` by resending the command to the node that just refused it until the
+/// client stops, and meanwhile takes a reply in flight for the answer to its `ASKING`, so later
+/// replies reach the wrong callers. With no redirect allowed it never gets there. A `MOVED` still
+/// brings the client's slot map up to date before the command fails.
+fn connection_config() -> ConnectionConfig {
+    ConnectionConfig {
+        max_redirections: 0,
+        ..ConnectionConfig::default()
+    }
+}
+
 impl<Env: Envelope> Broker for RedisBroker<Env> {
     type Error = RedisError;
     type Connected = ConnectedRedisBroker<Env>;
@@ -876,6 +894,17 @@ impl<Env: Envelope> Broker for RedisBroker<Env> {
                     .await
                     .map_err(|err| RedisError::Connect(Box::new(err)))?;
             }
+            let follows_redirects = pool
+                .clients()
+                .iter()
+                .any(|client| client.connection_config().max_redirections != 0);
+            if clustered && follows_redirects {
+                warn!(
+                    "this cluster pool follows redirects: while a slot moves a refused publish can \
+                     be reported stored, replies can reach the wrong caller and a client can stop; \
+                     build the pool with `ConnectionConfig {{ max_redirections: 0, .. }}`"
+                );
+            }
             // The subscriptions' own connections reconnect the way the caller's pool does.
             (pool.clone(), pool.next().client_reconnect_policy())
         } else {
@@ -883,7 +912,7 @@ impl<Env: Envelope> Broker for RedisBroker<Env> {
             let pool = Pool::new(
                 config.clone(),
                 None,
-                None,
+                Some(connection_config()),
                 Some(reconnect.clone()),
                 self.pool_size,
             )
@@ -1318,8 +1347,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
             // `SSUBSCRIBE` is answered by the server, so `fred` waits for it and there is nothing
             // left to confirm here.
             PubSubMode::Sharded => {
-                client
-                    .ssubscribe(channel)
+                redirect::once(|| client.ssubscribe(channel.clone()))
                     .await
                     .map_err(RedisError::subscribe)?;
             }
@@ -1636,7 +1664,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let client = Client::new(
             self.core.config.clone(),
             performance,
-            None,
+            Some(connection_config()),
             self.core.reconnect.clone(),
         );
         // `init` spawns the task that drives the connection on the runtime it is polled on; it is
@@ -1856,7 +1884,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
     }
 
     /// The in-process server, which is all the harness injects into and reads.
-    fn in_process(&self, what: &str) -> &Arc<in_process::Server> {
+    pub(crate) fn in_process(&self, what: &str) -> &Arc<in_process::Server> {
         self.core.loopback().server().unwrap_or_else(|| {
             panic!(
                 "TestableBroker::{what} reached a broker connected with `connect`; the harness \
@@ -1983,8 +2011,9 @@ pub(crate) async fn ensure_group(
     group: &str,
     start_id: &str,
 ) -> Result<(), RedisError> {
+    let client = pick(pool);
     let result: Result<String, fred::error::Error> =
-        pool.xgroup_create(key, group, start_id, true).await;
+        redirect::once(|| client.xgroup_create(key, group, start_id, true)).await;
     match result {
         Ok(_) => Ok(()),
         // BUSYGROUP: the group already exists, which is the steady-state case.

@@ -116,6 +116,9 @@ pub(crate) struct Server {
     /// it, as the broker runs its own tasks.
     runtime: Handle,
     this: Weak<Self>,
+    /// The commands a test has the server refuse, by name, and how many times each.
+    #[cfg(test)]
+    refusals: Mutex<Vec<(&'static str, usize)>>,
 }
 
 /// The keyspace and what the model tracks beside it.
@@ -178,6 +181,8 @@ pub(crate) async fn connect(
         next_reader: AtomicU64::new(0),
         runtime: Handle::current(),
         this: this.clone(),
+        #[cfg(test)]
+        refusals: Mutex::default(),
     });
     // `fred` refuses an empty pool before anything is built; asking it keeps that answer.
     Pool::new(config.clone(), None, None, None, pool_size)
@@ -275,6 +280,10 @@ impl Server {
         if self.closed.load(Ordering::Acquire) {
             return Err(args::server_error("ERR the connection is closed"));
         }
+        #[cfg(test)]
+        if self.refuses(&command.cmd) {
+            return Err(args::server_error("ERR refused by the test"));
+        }
         let result = {
             let mut state = self.lock();
             state.run(self, command)
@@ -294,6 +303,26 @@ impl Server {
         };
         self.changed.notify_waiters();
         result
+    }
+
+    /// Has the next `times` commands named `command` refused.
+    #[cfg(test)]
+    pub(crate) fn refuse(&self, command: &'static str, times: usize) {
+        self.refusals
+            .lock()
+            .expect("refusals poisoned")
+            .push((command, times));
+    }
+
+    #[cfg(test)]
+    fn refuses(&self, command: &str) -> bool {
+        self.refusals
+            .lock()
+            .expect("refusals poisoned")
+            .iter_mut()
+            .find(|(name, left)| *left > 0 && name.eq_ignore_ascii_case(command))
+            .map(|(_, left)| *left -= 1)
+            .is_some()
     }
 
     /// Marks the server closed: every later command is refused, and a waiting read returns.

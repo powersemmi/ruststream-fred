@@ -24,14 +24,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use fred::clients::Pool;
+use fred::error::{Error, ErrorKind};
 use fred::interfaces::{KeysInterface, SortedSetsInterface, StreamsInterface};
 use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::{AckError, HeaderMap};
-use tracing::warn;
+use tracing::{error, warn};
 
+use crate::connection::pick;
 use crate::envelope::{Envelope, RustStream, SealError, unframe_own};
 use crate::error::RedisError;
 use crate::loopback::Loopback;
+use crate::redirect;
 
 /// How many due entries one sweep pass claims and re-publishes before yielding back to the read
 /// loop. Bounds the work a single fetch does so a large backlog cannot stall fresh delivery.
@@ -205,6 +208,15 @@ fn decode_member(member: &[u8]) -> Option<(Bytes, HeaderMap)> {
     Some(unframe_own(body).unwrap_or_else(|| (Bytes::copy_from_slice(body), HeaderMap::new())))
 }
 
+/// The delivery id a member was salted with, for a message about that member.
+fn entry_id(member: &[u8]) -> &[u8] {
+    member
+        .get(0..4)
+        .and_then(|len| <[u8; 4]>::try_from(len).ok())
+        .and_then(|len| member.get(4..4_usize.checked_add(u32::from_be_bytes(len) as usize)?))
+        .unwrap_or_default()
+}
+
 /// The framework retry count a re-published copy carries next: the one on the delivery, plus this
 /// round.
 fn next_retry_count(headers: &HeaderMap) -> u64 {
@@ -215,7 +227,7 @@ fn next_retry_count(headers: &HeaderMap) -> u64 {
         + 1
 }
 
-fn broker_err(err: fred::error::Error) -> AckError {
+fn broker_err(err: Error) -> AckError {
     AckError::Broker(Box::new(err))
 }
 
@@ -269,27 +281,67 @@ impl DelayConfig {
         delay: Duration,
         envelope: &Env,
     ) -> Result<(), AckError> {
-        let (score, member) = self
-            .scheduled(id, payload, headers, delay, envelope)
-            .map_err(|err| AckError::Broker(Box::new(RedisError::seal(stream_key, err))))?;
-        let _: i64 = pool
-            .zadd(
+        let entry = || {
+            self.scheduled(id, payload, headers, delay, envelope)
+                .map_err(|err| AckError::Broker(Box::new(RedisError::seal(stream_key, err))))
+        };
+        let client = pick(pool);
+        let add = |entry: (f64, Vec<u8>)| {
+            client.zadd::<(), _, _>(self.zset_key.as_str(), None, None, false, false, entry)
+        };
+        let first = add(entry()?).await;
+        match first {
+            Err(err) if redirect::refused(&err) => add(entry()?).await,
+            other => other,
+        }
+        .map_err(broker_err)?;
+        if let Some(ttl) = self.ttl {
+            redirect::once(|| {
+                client.pexpire::<(), _>(self.zset_key.as_str(), ttl_millis(ttl), None)
+            })
+            .await
+            .map_err(broker_err)?;
+        }
+        Ok(())
+    }
+
+    /// Returns a claimed `member` to the queue after its write to `stream_key` failed, so a later
+    /// sweep sends it.
+    async fn put_back(&self, pool: &Pool, stream_key: &str, member: Bytes, score: f64) {
+        let client = pick(pool);
+        let add = || {
+            client.zadd::<(), _, _>(
                 self.zset_key.as_str(),
                 None,
                 None,
                 false,
                 false,
-                (score, member),
+                (score, member.clone()),
             )
-            .await
-            .map_err(broker_err)?;
-        if let Some(ttl) = self.ttl {
-            let _: i64 = pool
-                .pexpire(self.zset_key.as_str(), ttl_millis(ttl), None)
-                .await
-                .map_err(broker_err)?;
+        };
+        if let Err(error) = redirect::again(add().await, add).await {
+            error!(
+                subscription = stream_key,
+                queue = self.zset_key.as_str(),
+                entry = %String::from_utf8_lossy(entry_id(&member)),
+                %error,
+                "a delayed retry is lost: it was taken out of the queue, and neither the stream \
+                 nor the queue accepted it"
+            );
+            return;
         }
-        Ok(())
+        // The claim may have emptied the queue, and a key created anew has no expiry.
+        if let Some(ttl) = self.ttl
+            && let Err(error) = client
+                .pexpire::<(), _>(self.zset_key.as_str(), ttl_millis(ttl), None)
+                .await
+        {
+            warn!(
+                queue = self.zset_key.as_str(),
+                %error,
+                "the delay queue has no expiry until the next retry is scheduled"
+            );
+        }
     }
 
     /// Moves entries whose `fire_at` has passed from the delay ZSET back onto `stream_key`,
@@ -305,18 +357,20 @@ impl DelayConfig {
         envelope: &Env,
     ) -> Result<(), RedisError> {
         let now = as_score(self.now_ms());
-        let due: Vec<Bytes> = pool
-            .zrangebyscore(
+        let client = pick(pool);
+        let due: Vec<(Bytes, f64)> = redirect::once(|| {
+            client.zrangebyscore(
                 self.zset_key.as_str(),
                 0.0,
                 now,
-                false,
+                true,
                 Some((0, SWEEP_BATCH)),
             )
-            .await
-            .map_err(RedisError::stream)?;
+        })
+        .await
+        .map_err(RedisError::stream)?;
 
-        for member in due {
+        for (member, score) in due {
             let Some((payload, headers)) = decode_member(&member) else {
                 continue;
             };
@@ -336,18 +390,35 @@ impl DelayConfig {
                     continue;
                 }
             };
-            let removed: i64 = pool
-                .zrem(self.zset_key.as_str(), member.clone())
-                .await
-                .map_err(RedisError::stream)?;
+            let client = pick(pool);
+            let removed: i64 =
+                redirect::once(|| client.zrem(self.zset_key.as_str(), member.clone()))
+                    .await
+                    .map_err(RedisError::stream)?;
             // Another sweeper already claimed and re-published this entry.
             if removed != 1 {
                 continue;
             }
-            let _: String = pool
+            // The queue and the stream may sit on different nodes, and each client of the pool
+            // learns of a move on its own: the write can be refused after the claim went through.
+            let client = pick(pool);
+            let written: Result<(), _> = client
                 .xadd(stream_key, false, None::<()>, "*", fields)
-                .await
-                .map_err(RedisError::stream)?;
+                .await;
+            let written = redirect::again(written, || async {
+                // `seal_entry` accepted these bytes above.
+                let fields = envelope
+                    .seal_entry(payload.to_vec(), &headers)
+                    .map_err(|err| Error::new(ErrorKind::InvalidArgument, err.to_string()))?;
+                client
+                    .xadd(stream_key, false, None::<()>, "*", fields)
+                    .await
+            })
+            .await;
+            if let Err(err) = written {
+                self.put_back(pool, stream_key, member, score).await;
+                return Err(RedisError::stream(err));
+            }
         }
         Ok(())
     }

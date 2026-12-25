@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use fred::clients::{Client, Pool};
-use fred::error::ErrorKind;
+use fred::error::{Error, ErrorKind};
 use fred::interfaces::{KeysInterface, ListInterface, SortedSetsInterface};
 use fred::types::Value;
 use fred::types::lists::LMoveDirection;
@@ -44,14 +44,16 @@ use ruststream::{
 
 use crate::batch::{Member, ReadBatches};
 use crate::broker::{ConnectedRedisBroker, RedisCore};
-use crate::connection::{Connection, ReadConnection};
+use crate::connection::{Connection, ReadConnection, pick};
 use crate::envelope::{Body, Envelope, EnvelopeChoice, Inherited, RustStream};
 use crate::loopback::{InFlight, Loopback, Tap};
 use crate::partition::{RedisPublishOptions, resolved_headers};
 use crate::pipeline::{ListForm, Round, RoundMessage, Window};
 use crate::publisher::joins_round;
 use crate::recovery::{self, RecoveryConfig};
+use crate::redirect;
 use crate::{error::RedisError, message::PARTITION_KEY_HEADER};
+use tracing::warn;
 
 /// This form's publish policy, [`RedisListPublish`], under the mount-site name every form gives
 /// its own. Its options, the envelope and the key TTL, still chain off it.
@@ -139,9 +141,7 @@ fn block_secs(block: Duration) -> f64 {
 /// Normalizes a blocking pop (`BRPOP` / `BLMOVE`) result: fred reports a timed-out pop with nothing
 /// available as a timeout error rather than an empty reply, so treat that as "no entry this round"
 /// and let the read loop retry. Any other error propagates.
-fn empty_on_timeout<T>(
-    result: Result<Option<T>, fred::error::Error>,
-) -> Result<Option<T>, RedisError> {
+fn empty_on_timeout<T>(result: Result<Option<T>, Error>) -> Result<Option<T>, RedisError> {
     match result {
         Ok(value) => Ok(value),
         Err(err) if matches!(err.kind(), ErrorKind::Timeout) => Ok(None),
@@ -699,36 +699,50 @@ impl<Env: Envelope> ListWire<Env> {
                 recovery::sweep_orphans(self.connection.pool(), cfg, &self.key, &self.processing)
                     .await?;
             }
+            let client = self.reader.client();
             let value: Option<Bytes> = empty_on_timeout(
-                self.reader
-                    .client()
-                    .blmove(
+                redirect::once(|| {
+                    client.blmove(
                         self.key.as_str(),
                         self.processing.as_str(),
                         LMoveDirection::Right,
                         LMoveDirection::Left,
                         secs,
                     )
-                    .await,
+                })
+                .await,
             )?;
             let Some(value) = value else {
                 return Ok(None);
             };
             let handle = match &self.recovery {
+                // The entry is on the processing list already, so it is delivered whether or not
+                // the recovery set took it: an error here would leave it there for good.
                 Some(cfg) => {
-                    let member =
-                        recovery::record_claim(self.connection.pool(), cfg, &value).await?;
-                    Some(RecoveryHandle {
-                        zset_key: cfg.zset_key.clone(),
-                        member,
-                    })
+                    match recovery::record_claim(self.connection.pool(), cfg, &value).await {
+                        Ok(member) => Some(RecoveryHandle {
+                            zset_key: cfg.zset_key.clone(),
+                            member,
+                        }),
+                        Err(error) => {
+                            warn!(
+                                subscription = self.key.as_str(),
+                                queue = cfg.zset_key.as_str(),
+                                %error,
+                                "an entry is delivered untracked: a crash before it is settled leaves \
+                                 it on the processing list"
+                            );
+                            None
+                        }
+                    }
                 }
                 None => None,
             };
             Ok(Some(self.reliable_message(value, handle)))
         } else {
+            let client = self.reader.client();
             let popped: Option<(String, Bytes)> =
-                empty_on_timeout(self.reader.client().brpop(self.key.as_str(), secs).await)?;
+                empty_on_timeout(redirect::once(|| client.brpop(self.key.as_str(), secs)).await)?;
             Ok(popped.map(|(_, v)| self.simple_message(v)))
         }
     }
@@ -750,7 +764,7 @@ impl<Env: Envelope> ListWire<Env> {
 
     /// The window's client: a connection of the pool, where no pop blocks.
     pub(crate) fn round_client(&self) -> Client {
-        self.shared.connection.pool().next().clone()
+        pick(self.shared.connection.pool()).clone()
     }
 
     /// The key this subscription reads.
@@ -774,32 +788,21 @@ impl<Env: Envelope> ListWire<Env> {
                 recovery::sweep_orphans(self.connection.pool(), cfg, &self.key, &self.processing)
                     .await?;
             }
-            let claims = self.reader.client().pipeline();
-            for _ in 0..count {
-                claims
-                    .lmove::<(), _, _>(
-                        self.key.as_str(),
-                        self.processing.as_str(),
-                        LMoveDirection::Right,
-                        LMoveDirection::Left,
-                    )
-                    .await
-                    .map_err(RedisError::stream)?;
+            let mut refused = self.claim_pipelined(count, into).await?;
+            // A finished move refuses the whole pipeline once, and the client has the new slot
+            // map by now. With something moved the pipeline is not sent again: what is in hand is
+            // delivered, and the next read meets whatever is left.
+            if into.len() == before && refused.as_ref().is_some_and(redirect::refused) {
+                refused = self.claim_pipelined(count, into).await?;
             }
-            for reply in claims.try_all::<Value>().await {
-                // An empty answer is a pop that found the queue dry; a producer may push between
-                // two of them, so every answer is read: each entry answered is on the processing
-                // list now and has to be delivered.
-                match reply.map_err(RedisError::stream)? {
-                    Value::Null => {}
-                    value => into.push_back((value_bytes(value)?, None)),
-                }
+            if into.len() == before
+                && let Some(error) = refused
+            {
+                return Err(RedisError::stream(error));
             }
         } else {
-            let popped: Value = self
-                .reader
-                .client()
-                .rpop(self.key.as_str(), Some(count))
+            let client = self.reader.client();
+            let popped: Value = redirect::once(|| client.rpop(self.key.as_str(), Some(count)))
                 .await
                 .map_err(RedisError::stream)?;
             if let Value::Array(values) = popped {
@@ -818,28 +821,65 @@ impl<Env: Envelope> ListWire<Env> {
         self.track(into.range_mut(before..)).await
     }
 
+    /// Claims up to `count` entries with one pipeline of `LMOVE` into `into`, and returns the
+    /// first refusal among the replies.
+    ///
+    /// Every reply is read: an entry any of them moved is on the processing list now and has to be
+    /// delivered. An empty answer is a pop that found the queue dry, and a producer may push
+    /// between two of them.
+    async fn claim_pipelined(
+        &self,
+        count: usize,
+        into: &mut VecDeque<Claimed>,
+    ) -> Result<Option<Error>, RedisError> {
+        let claims = self.reader.client().pipeline();
+        for _ in 0..count {
+            claims
+                .lmove::<(), _, _>(
+                    self.key.as_str(),
+                    self.processing.as_str(),
+                    LMoveDirection::Right,
+                    LMoveDirection::Left,
+                )
+                .await
+                .map_err(RedisError::stream)?;
+        }
+        let mut refused = None;
+        for reply in claims.try_all::<Value>().await {
+            match reply {
+                Ok(Value::Null) => {}
+                Ok(value) => into.push_back((value_bytes(value)?, None)),
+                Err(error) => {
+                    refused.get_or_insert(error);
+                }
+            }
+        }
+        Ok(refused)
+    }
+
     /// Waits for one entry on an empty list: `BLMOVE` into the processing list on a reliable list,
     /// `BRPOP` on a simple one. `None` when the wait timed out.
     async fn wait_one(&self) -> Result<Option<Bytes>, RedisError> {
         #[cfg(feature = "testing")]
         self.tap.readable().await;
         let secs = block_secs(self.block);
+        let client = self.reader.client();
         if self.reliable {
             empty_on_timeout(
-                self.reader
-                    .client()
-                    .blmove(
+                redirect::once(|| {
+                    client.blmove(
                         self.key.as_str(),
                         self.processing.as_str(),
                         LMoveDirection::Right,
                         LMoveDirection::Left,
                         secs,
                     )
-                    .await,
+                })
+                .await,
             )
         } else {
             let popped: Option<(String, Bytes)> =
-                empty_on_timeout(self.reader.client().brpop(self.key.as_str(), secs).await)?;
+                empty_on_timeout(redirect::once(|| client.brpop(self.key.as_str(), secs)).await)?;
             Ok(popped.map(|(_, value)| value))
         }
     }
@@ -852,7 +892,7 @@ impl<Env: Envelope> ListWire<Env> {
         let Some(cfg) = &self.recovery else {
             return Ok(());
         };
-        let tracking = self.connection.pool().next().pipeline();
+        let tracking = pick(self.connection.pool()).pipeline();
         let mut any = false;
         for (value, handle) in claimed {
             let (score, member) = cfg.tracked(value);
@@ -1134,12 +1174,15 @@ impl<Env: Envelope> Settle for RedisListMessage<Env> {
     }
 }
 
-fn ack_broker(err: fred::error::Error) -> AckError {
+fn ack_broker(err: Error) -> AckError {
     AckError::Broker(Box::new(err))
 }
 
 async fn lpush(pool: &Pool, key: &str, body: Bytes) -> Result<(), AckError> {
-    let _: i64 = pool.lpush(key, body).await.map_err(ack_broker)?;
+    let client = pick(pool);
+    redirect::once(|| client.lpush::<(), _, _>(key, body.clone()))
+        .await
+        .map_err(ack_broker)?;
     Ok(())
 }
 
@@ -1151,8 +1194,8 @@ async fn settle(
     handle: &ListAck,
     value: &Bytes,
 ) -> Result<(), AckError> {
-    let _: i64 = pool
-        .lrem(processing, 1, value.clone())
+    let client = pick(pool);
+    redirect::once(|| client.lrem::<(), _, _>(processing, 1, value.clone()))
         .await
         .map_err(ack_broker)?;
     if let Some(rec) = &handle.recovery {
@@ -1417,10 +1460,14 @@ impl<Env: Envelope> RedisListPublisher<Env> {
         headers: &HeaderMap,
         options: Option<&RedisPublishOptions>,
     ) -> Result<(), RedisError> {
-        let mut body = Vec::with_capacity(payload.len());
-        self.envelope
-            .seal(payload, headers, &mut body)
-            .map_err(|err| RedisError::seal(key, err))?;
+        let seal = || {
+            let mut body = Vec::with_capacity(payload.len());
+            self.envelope
+                .seal(payload, headers, &mut body)
+                .map_err(|err| RedisError::seal(key, err))?;
+            Ok::<_, RedisError>(body)
+        };
+        let body = seal()?;
         if let Some(round) = self
             .core
             .rounds()
@@ -1431,7 +1478,7 @@ impl<Env: Envelope> RedisListPublisher<Env> {
                 .await
                 .map_err(RedisError::publish);
         }
-        push(&self.core.pool()?, self.ttl, key, body).await
+        push(&self.core.pool()?, self.ttl, key, body, seal).await
     }
 }
 
@@ -1442,14 +1489,22 @@ pub(crate) async fn push(
     ttl: Option<Duration>,
     key: &str,
     body: Vec<u8>,
+    reseal: impl FnOnce() -> Result<Vec<u8>, RedisError>,
 ) -> Result<(), RedisError> {
+    let client = pick(pool);
     let Some(ttl) = ttl else {
-        let _: i64 = pool.lpush(key, body).await.map_err(RedisError::publish)?;
-        return Ok(());
+        let first: Result<(), _> = client.lpush(key, body).await;
+        return match first {
+            Err(err) if redirect::refused(&err) => client
+                .lpush(key, reseal()?)
+                .await
+                .map_err(RedisError::publish),
+            other => other.map_err(RedisError::publish),
+        };
     };
     // Push the entry and re-arm the key TTL in one pipeline, so an actively used queue keeps
     // resetting its expiry and only an idle one is allowed to lapse.
-    let pipeline = pool.next().pipeline();
+    let pipeline = client.pipeline();
     let _: () = pipeline
         .lpush(key, body)
         .await
@@ -1458,13 +1513,127 @@ pub(crate) async fn push(
         .pexpire(key, ttl_millis(ttl), None)
         .await
         .map_err(RedisError::publish)?;
-    let _: Vec<Value> = pipeline.all().await.map_err(RedisError::publish)?;
-    Ok(())
+    // Each command is answered on its own, and a slot can move between the two: only the one
+    // that was refused runs again, so the entry is never pushed twice.
+    let mut replies = pipeline.try_all::<Value>().await.into_iter();
+    let (Some(pushed), Some(expired)) = (replies.next(), replies.next()) else {
+        unreachable!("a pipeline answers every command it was given")
+    };
+    match pushed {
+        Err(err) if redirect::refused(&err) => {
+            let _: () = client
+                .lpush(key, reseal()?)
+                .await
+                .map_err(RedisError::publish)?;
+        }
+        other => {
+            other.map_err(RedisError::publish)?;
+            match expired {
+                Err(err) if redirect::refused(&err) => {}
+                other => return other.map(drop).map_err(RedisError::publish),
+            }
+        }
+    }
+    client
+        .pexpire(key, ttl_millis(ttl), None)
+        .await
+        .map_err(RedisError::publish)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "testing")]
+    use crate::broker::RedisBroker;
+    #[cfg(feature = "testing")]
+    use crate::live_cluster::moving;
+    #[cfg(feature = "testing")]
+    use ruststream::testing::InProcess;
+    #[cfg(feature = "testing")]
+    use ruststream::{Broker, ConnectedBroker};
+
+    /// An entry a later `LMOVE` of the pipeline moved is on the processing list, whatever an
+    /// earlier one was answered with.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_claim_delivers_what_was_moved_after_a_refused_move() {
+        let broker = RedisBroker::standalone("redis://127.0.0.1:6379")
+            .connect_in_process()
+            .await
+            .expect("connect");
+        let wire = broker
+            .open_list(RedisList::new("jobs").reliable())
+            .await
+            .expect("open");
+        let pool = broker.pool_handle().expect("live pool");
+        for job in ["1", "2"] {
+            let _: i64 = pool.lpush("jobs", job).await.expect("lpush");
+        }
+        broker.in_process("refuse").refuse("LMOVE", 1);
+        let mut claimed = VecDeque::new();
+        wire.claim(3, &mut claimed).await.expect("claim");
+        let claimed: Vec<_> = claimed.iter().map(|(value, _)| value.clone()).collect();
+        assert_eq!(claimed, [Bytes::from("1"), Bytes::from("2")]);
+    }
+
+    /// With nothing moved the refusal is the read's answer.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_claim_that_moved_nothing_reports_the_refusal() {
+        let broker = RedisBroker::standalone("redis://127.0.0.1:6379")
+            .connect_in_process()
+            .await
+            .expect("connect");
+        let wire = broker
+            .open_list(RedisList::new("jobs").reliable())
+            .await
+            .expect("open");
+        let pool = broker.pool_handle().expect("live pool");
+        let _: i64 = pool.lpush("jobs", "1").await.expect("lpush");
+        broker.in_process("refuse").refuse("LMOVE", 2);
+        let mut claimed = VecDeque::new();
+        assert!(wire.claim(2, &mut claimed).await.is_err());
+        assert!(claimed.is_empty());
+    }
+
+    /// The claim of a `.pipeline()` subscription is a pipeline of its own, on a connection that
+    /// read the slot map before the move.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pipelined_claim_follows_a_finished_move() {
+        let Ok(url) = std::env::var("REDIS_CLUSTER_TEST_URL") else {
+            assert!(
+                std::env::var("RUSTSTREAM_REQUIRE_LIVE").is_err(),
+                "RUSTSTREAM_REQUIRE_LIVE is set, so REDIS_CLUSTER_TEST_URL has to be"
+            );
+            return;
+        };
+        let tag = "{redirects-first-claims}";
+        let key = format!("{tag}k");
+        moving(&url.clone(), tag, |slot| async move {
+            let broker = Broker::connect(RedisBroker::cluster([url]))
+                .await
+                .expect("connect");
+            let wire = broker
+                .open_list(RedisList::new(key.clone()).reliable())
+                .await
+                .expect("open");
+            let pool = broker.pool_handle().expect("live pool");
+            let processing = format!("{{{key}}}:processing");
+            for left in [key.clone(), processing] {
+                let _: i64 = pool.del(left).await.expect("del");
+            }
+            let _: i64 = pool.lpush(key.as_str(), "1").await.expect("lpush");
+            slot.begin(slot.source, slot.target).await;
+            slot.finish(slot.source, slot.target).await;
+            let mut claimed = VecDeque::new();
+            wire.claim(2, &mut claimed).await.expect("no refusal");
+            let claimed: Vec<_> = claimed.iter().map(|(value, _)| value.clone()).collect();
+            assert_eq!(claimed, [Bytes::from("1")]);
+            broker.shutdown().await.expect("shutdown");
+        })
+        .await;
+    }
 
     #[test]
     fn ttl_millis_converts_and_clamps() {

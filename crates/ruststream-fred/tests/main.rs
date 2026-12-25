@@ -4,14 +4,17 @@ mod lent;
 mod live;
 
 mod adopted_pool;
+mod adopted_redirects;
 mod asyncapi;
 mod block_order;
 mod both_modes_fred;
 mod claiming;
+mod cluster_redirects;
 mod cluster_transactions;
 mod conformance_fred;
 mod conformance_suites;
 mod connect_runtime;
+mod dead_connection;
 mod deferred_retry;
 mod envelopes;
 mod framing;

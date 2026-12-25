@@ -82,6 +82,14 @@ impl Connection {
     }
 }
 
+/// The client one command, and its repeat, are sent on: a connected one while the pool has one.
+///
+/// `Pool::next` hands out a client whose connection is down as readily as any other, and a command
+/// queued on it waits for the reconnect.
+pub(crate) fn pick(pool: &Pool) -> &Client {
+    pool.next_connected()
+}
+
 #[cold]
 const fn shut_down() -> RedisError {
     RedisError::ShutDown
