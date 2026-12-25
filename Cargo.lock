@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-fred"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-fred-bench"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "fred",
  "futures",
