@@ -16,6 +16,7 @@ It reads `quotes.eu`, `quotes.us` and any other channel the glob matches, with t
 A channel needs no setup in Redis, so a channel first used after startup is read as well.
 The subscription's name is the glob itself.
 Patterns are classic Pub/Sub: sharded delivery has no pattern subscription, and the descriptor takes no mode.
+On a cluster a pattern subscription hangs on one node, and [moves to another](../broker/cluster.md#pubsub-when-nodes-change) once that node leaves the cluster.
 A handler reads the channel a delivery came on through the [`Channel`](api:ruststream_fred::context::keys::Channel) key of [`PubSubContext`](api:ruststream_fred::context::PubSubContext).
 A glob is not a channel a `PUBLISH` can name, so the descriptor offers no address for a [retry copy](../acknowledgement/out-retry.md).
 The registration names one with `.out_retry(policy).to(channel)`, and a registration that names none does not start.

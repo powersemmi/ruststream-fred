@@ -38,9 +38,36 @@ Other slots go on as before.
 - An acknowledgement can be refused while the slot is on its way, and the entry stays where it was.
   A [`claiming`](../streams/claiming.md) or [`reclaim`](../streams/reclaim.md) subscription and a list [recovery set](../lists/recovery.md) deliver it again, so the handler sees it twice.
   Without one of them it stays pending in the group, or on the processing list.
-- A [sharded Pub/Sub](../pubsub/pubsub-mode.md) subscription stops receiving when its channel's slot moves; restart the service after a resharding.
+- A [sharded Pub/Sub](../pubsub/pubsub-mode.md) subscription follows its channel's slot, as [below](#pubsub-when-nodes-change).
 
 A pool the service builds itself needs [one setting of its own](./from-pool.md#on-a-cluster).
+
+## Pub/Sub when nodes change
+
+A Pub/Sub subscription is brought back by itself when the cluster takes it away.
+Messages published in the gap are lost, and none arrives twice.
+
+- A [sharded](../pubsub/pubsub-mode.md) subscription is checked every 5 seconds on its own connection.
+  `CLIENT INFO` asks whether the server still holds it.
+  When the server does not answer the question, the subscription subscribes once more, which changes nothing while it is held.
+  A connection on RESP2, the default, is not answered while it is subscribed, so a check costs two commands.
+  After its slot moved or its shard failed over, it subscribes again, so the gap lasts up to about 5 seconds.
+- A node that hangs, or whose host is gone, closes no connection.
+  A sharded check that gets no answer for 5 seconds asks the configured nodes who took its place, up to 10 seconds for each that does not answer either.
+  Give the broker more than one node, so that one of them can answer.
+  On a [pool of the service's own](./from-pool.md) without a reconnection policy it asks nobody and waits until the node answers again.
+- A classic or [pattern](../pubsub/pattern.md) subscription hangs on one node and receives what every node publishes.
+  It subscribes again after a dropped connection, and on another node once its own has left the cluster.
+- A node that the cluster forgot and that keeps running leaves the subscriptions held on it silent until it stops.
+  That covers a sharded one too: a node drained of its slots becomes a replica and goes on serving it.
+- A subscribe that fails is tried again with a growing pause, up to 5 seconds, until it works.
+
+An ACL user of such a service needs the subscribe and unsubscribe commands of its subscriptions.
+`CLIENT INFO` (`+client|info`) is optional.
+A user without it keeps its subscriptions, and the server records each refused `CLIENT INFO` in `ACL LOG`.
+The warning about a gap is then missing for a sharded subscription that was taken away and came back without a redirect.
+
+The log names the subscription: `was taken away and is back` after a gap, `could not subscribe again` and then `subscribes again` around failing attempts.
 
 ## Testing
 

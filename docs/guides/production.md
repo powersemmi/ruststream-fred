@@ -96,8 +96,7 @@ What a subscription does once its connection is back:
   If the server lost the consumer group, as on a restart that kept no data, the subscription creates the group again and reads the stream from its start.
 - A Pub/Sub subscription subscribes again.
   Messages published while it was disconnected are lost, as Pub/Sub never keeps them.
-- A sharded Pub/Sub subscription on a cluster is not restored after a resharding moves its channel's slot to another node.
-  The server ends that subscription without dropping the connection, so nothing reconnects; restart the service after a resharding.
+  On a cluster it also subscribes again [when its node changes](../components/broker/cluster.md#pubsub-when-nodes-change), with no connection dropped.
 
 For another reconnection policy, or any other setting the builders do not reach, build a `fred` `Pool` yourself and wrap it with [`from_pool`](../components/broker/from-pool.md).
 The subscriptions' own connections then reconnect by that pool's policy.
