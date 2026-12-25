@@ -736,13 +736,7 @@ impl<Env: Envelope> ListWire<Env> {
                             member,
                         }),
                         Err(error) => {
-                            warn!(
-                                subscription = self.key.as_str(),
-                                queue = cfg.zset_key.as_str(),
-                                %error,
-                                "an entry is delivered untracked: a crash before it is settled leaves \
-                                 it on the processing list"
-                            );
+                            self.warn_untracked(cfg, &error);
                             None
                         }
                     }
@@ -844,7 +838,8 @@ impl<Env: Envelope> ListWire<Env> {
             // rest of what arrived.
             into.push_back((value, None));
         }
-        self.track(into.range_mut(before..)).await
+        self.track(into.range_mut(before..)).await;
+        Ok(())
     }
 
     /// Claims up to `count` entries with one pipeline of `LMOVE` into `into`, and returns the
@@ -911,13 +906,23 @@ impl<Env: Envelope> ListWire<Env> {
     }
 
     /// Records every fresh claim in the recovery ZSET, in one pipeline.
-    async fn track<'a>(
+    ///
+    /// The entries are on the processing list already, so they are delivered whether or not the set
+    /// took them, as on the read of one entry.
+    async fn track<'a>(&self, claimed: impl Iterator<Item = &'a mut Claimed>) {
+        if let Some(cfg) = &self.recovery
+            && let Err(error) = self.record_claims(cfg, claimed).await
+        {
+            self.warn_untracked(cfg, &RedisError::stream(error));
+        }
+    }
+
+    /// The pipeline of [`track`](Self::track).
+    async fn record_claims<'a>(
         &self,
+        cfg: &RecoveryConfig,
         claimed: impl Iterator<Item = &'a mut Claimed>,
-    ) -> Result<(), RedisError> {
-        let Some(cfg) = &self.recovery else {
-            return Ok(());
-        };
+    ) -> Result<(), Error> {
         let tracking = pick(self.connection.pool()).pipeline();
         let mut any = false;
         for (value, handle) in claimed {
@@ -931,8 +936,7 @@ impl<Env: Envelope> ListWire<Env> {
                     false,
                     (score, member.clone()),
                 )
-                .await
-                .map_err(RedisError::stream)?;
+                .await?;
             *handle = Some(RecoveryHandle {
                 zset_key: cfg.zset_key.clone(),
                 member,
@@ -945,13 +949,27 @@ impl<Env: Envelope> ListWire<Env> {
         if let Some(ttl) = cfg.ttl_millis() {
             tracking
                 .pexpire::<(), _>(cfg.zset_key.as_str(), ttl, None)
-                .await
-                .map_err(RedisError::stream)?;
+                .await?;
         }
-        for reply in tracking.try_all::<Value>().await {
-            reply.map_err(RedisError::stream)?;
-        }
-        Ok(())
+        // The members and their scores are fixed, so what a refused pipeline did run runs again
+        // to no effect.
+        let send = || async {
+            let replies = tracking.try_all::<Value>().await;
+            replies.into_iter().try_for_each(|reply| reply.map(drop))
+        };
+        redirect::once(send).await
+    }
+
+    /// Says that what this read claimed is delivered without its claim in the recovery set.
+    #[cold]
+    fn warn_untracked(&self, cfg: &RecoveryConfig, error: &RedisError) {
+        warn!(
+            subscription = self.key.as_str(),
+            queue = cfg.zset_key.as_str(),
+            %error,
+            "an entry is delivered untracked: a crash before it is settled leaves it on the \
+             processing list"
+        );
     }
 
     fn message_of(&self, (value, recovery): Claimed) -> RedisListMessage<Env> {
@@ -1542,9 +1560,8 @@ pub(crate) async fn push(
     // Each command is answered on its own, and a slot can move between the two: only the one
     // that was refused runs again, so the entry is never pushed twice.
     let mut replies = pipeline.try_all::<Value>().await.into_iter();
-    let (Some(pushed), Some(expired)) = (replies.next(), replies.next()) else {
-        unreachable!("a pipeline answers every command it was given")
-    };
+    let pushed = replies.next().unwrap_or_else(unanswered);
+    let expired = replies.next().unwrap_or_else(unanswered);
     match pushed {
         Err(err) if redirect::refused(&err) => {
             let _: () = client
@@ -1566,11 +1583,23 @@ pub(crate) async fn push(
         .map_err(RedisError::publish)
 }
 
+/// The answer of a command whose pipeline got no reply for it: one that timed out or lost its
+/// connection gives a single error for all its commands.
+#[cold]
+fn unanswered() -> Result<Value, Error> {
+    Err(Error::new(
+        ErrorKind::Protocol,
+        "the server left a command of a pipeline unanswered",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(feature = "testing")]
     use crate::broker::RedisBroker;
+    #[cfg(feature = "testing")]
+    use crate::captured_log::Log;
     #[cfg(feature = "testing")]
     use crate::live_cluster::moving;
     #[cfg(feature = "testing")]
@@ -1661,6 +1690,81 @@ mod tests {
             broker.shutdown().await.expect("shutdown");
         })
         .await;
+    }
+
+    /// The recovery set, on a slot of its own, has moved: the claims are tracked all the same.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_tracking_of_a_pipelined_claim_follows_a_finished_move() {
+        let Ok(url) = std::env::var("REDIS_CLUSTER_TEST_URL") else {
+            assert!(
+                std::env::var("RUSTSTREAM_REQUIRE_LIVE").is_err(),
+                "RUSTSTREAM_REQUIRE_LIVE is set, so REDIS_CLUSTER_TEST_URL has to be"
+            );
+            return;
+        };
+        let tag = "{redirects-first-tracking}";
+        moving(&url.clone(), tag, |slot| async move {
+            let (key, claims) = ("{redirects-tracked-claims}", format!("{tag}claims"));
+            let broker = Broker::connect(RedisBroker::cluster([url]))
+                .await
+                .expect("connect");
+            let source = RedisList::new(key)
+                .reliable()
+                .processing(format!("{key}:processing"))
+                .recovery_zset(claims.clone())
+                .min_idle(Duration::from_mins(1));
+            let mut wire = broker.open_list(source).await.expect("open");
+            let pool = broker.pool_handle().expect("live pool");
+            let processing = format!("{key}:processing");
+            for left in [key.to_owned(), processing.clone(), claims.clone()] {
+                let _: i64 = pool.del(left).await.expect("del");
+            }
+            for job in ["1", "2"] {
+                let _: i64 = pool.lpush(key, job).await.expect("lpush");
+            }
+            slot.begin(slot.source, slot.target).await;
+            slot.finish(slot.source, slot.target).await;
+            let mut claimed = VecDeque::new();
+            // The sweep before the claim meets the move on one client, the tracking on another.
+            wire.claim(2, &mut claimed).await.expect("no refusal");
+            assert_eq!(claimed.len(), 2);
+            let client = pick(&pool);
+            let tracked: i64 = redirect::once(|| client.zcard(claims.as_str()))
+                .await
+                .expect("zcard");
+            assert_eq!(tracked, 2);
+            let _: i64 = pool.del(processing).await.expect("del");
+            broker.shutdown().await.expect("shutdown");
+        })
+        .await;
+    }
+
+    /// What a pipelined read claimed is delivered whether or not the recovery set took it, as on
+    /// the read of one entry, and the log says so.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_pipelined_claim_the_recovery_set_refuses_is_delivered_with_a_warning() {
+        let log = Log::default();
+        let _logging = log.capture();
+        let broker = RedisBroker::standalone("redis://127.0.0.1:6379")
+            .connect_in_process()
+            .await
+            .expect("connect");
+        let source = RedisList::new("jobs")
+            .reliable()
+            .recovery_zset("claims")
+            .min_idle(Duration::from_mins(1));
+        let mut wire = broker.open_list(source).await.expect("open");
+        let pool = broker.pool_handle().expect("live pool");
+        let _: i64 = pool.lpush("jobs", "1").await.expect("lpush");
+        broker.in_process("refuse").refuse("ZADD", 1);
+        let mut claimed = VecDeque::new();
+        wire.claim(2, &mut claimed).await.expect("the read worked");
+        assert_eq!(claimed.len(), 1);
+        let logged = log.lines();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("delivered untracked"), "{logged:?}");
     }
 
     /// The claim of a `.pipeline()` and of an `.atomic()` subscription waits as every read does.

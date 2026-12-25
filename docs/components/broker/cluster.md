@@ -32,6 +32,7 @@ Other slots go on as before.
 - A publish to a moving slot can fail with an error.
   Right after a move, a stream publish can fail once more on each connection of the [pool](./pool.md).
 - The crate repeats once, by itself, a list or channel publish, an acknowledgement, a retry and a read that met a finished move.
+  The flush of a [`.pipeline()`](../pipelining/flush.md) window is not repeated: it fails, and the subscription reports it.
 - A read of a moving slot waits with a growing pause, up to 5 seconds, and goes on once the slot has moved.
   The log says `reads are failing` and then `reads work again`, with the subscription's name.
 - An acknowledgement can be refused while the slot is on its way, and the entry stays where it was.
