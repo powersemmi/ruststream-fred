@@ -14,6 +14,7 @@ import TabItem from '@theme/TabItem';
 A reliable list keeps no idle time of its own, so the subscription records every claim in the named sorted set, scored by the time of the claim.
 Each read of the subscription sweeps the set and returns an entry claimed more than `min_idle` ago to the queue, where a live consumer takes it.
 The instance whose `ZREM` removes the record moves the entry: `LPUSH` onto the queue, then `LREM` from the processing list.
+Before that it looks the entry up with `LPOS`, which an ACL user of the service needs too.
 A crash between those two commands leaves the entry in both lists, so it is handled twice.
 A crash between the `ZREM` and the `LPUSH` leaves it on the processing list without a record, and the sweep does not return it.
 A claim the set refuses, as it can while a [cluster moves its slot](../broker/cluster.md#while-slots-move), is delivered all the same, and a warning says it is untracked.

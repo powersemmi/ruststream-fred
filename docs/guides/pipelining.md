@@ -86,7 +86,7 @@ The window collects the rounds of every delivery of one read.
 It leaves when the read's deliveries are all settled, so under load one round trip carries a whole fetched batch.
 On a trickle it leaves as soon as the last handler returns.
 A failed flush is reported once, with the subscription and the number of commands and settles it carried.
-The entries whose `XACK` failed stay pending and are delivered again.
+The entries whose `XACK` failed stay pending, and a [`claiming`](../components/streams/claiming.md) or [`reclaim`](../components/streams/reclaim.md) subscription delivers them again.
 
 A batch handler takes the round from its context, `ctx.context(keys::Pipeline)`, and its commands leave only if every entry of the batch is acknowledged ([Flush](../components/pipelining/flush.md)).
 

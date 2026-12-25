@@ -49,4 +49,6 @@ its acknowledgement then take effect together. Redis has no rollback: a command 
 every key of a segment has to share the slot of the subscription's key.
 
 A flush that fails is reported once on the delivery stream. On the forms that settle, an entry
-whose settle failed stays pending and is delivered again.
+whose settle failed stays pending in the group, or on the processing list. A
+[`claiming`](../components/streams/claiming.md) or [`reclaim`](../components/streams/reclaim.md)
+subscription and a list [recovery set](../components/lists/recovery.md) deliver it again.

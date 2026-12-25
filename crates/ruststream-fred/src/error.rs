@@ -65,7 +65,8 @@ pub enum RedisError {
     ///
     /// Reported once, on the subscription's delivery stream, and the message names the
     /// subscription, how many commands the flush carried and how many failed. On the forms that
-    /// settle, the entries whose settles failed stay pending and are delivered again.
+    /// settle, the entries whose settles failed stay pending in the group, or on the processing
+    /// list; a `claiming` or `reclaim` subscription and a list recovery set deliver them again.
     #[error("{0}")]
     Flush(String),
 

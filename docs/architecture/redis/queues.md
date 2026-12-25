@@ -48,8 +48,8 @@ A list keeps no record of who took an entry or when, so a consumer that dies aft
 leaves the entry on the processing list.
 [`recovery_zset`](api:ruststream_fred::list::RedisList::recovery_zset) keeps that record. Every
 claim is added to a sorted set, scored by its time. Each read first sweeps the claims older than
-`min_idle` and moves each of their entries back to the queue with `LREM` and `LPUSH`, at most 128
-per read.
+`min_idle` and moves each of their entries back to the queue with `LPUSH`, then `LREM`, at most
+128 per read.
 
 On a cluster both lists have to hash to one slot, because `BLMOVE` touches both keys. A
 subscription whose two keys land on different slots refuses to start. A hash tag such as

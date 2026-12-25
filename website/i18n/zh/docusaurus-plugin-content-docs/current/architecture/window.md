@@ -33,4 +33,4 @@ export const words = {
 
 [`.atomic()`](api:ruststream_fred::pipeline::RedisPipelineSteps::atomic) 把每个段包进 `MULTI` 和 `EXEC`，并把该投递自己的结算放在里面。于是处理器的副作用和它的确认同时生效。Redis 没有回滚：`EXEC` 内某条命令失败时，其他命令仍然会执行（[事务](https://redis.io/docs/latest/develop/using-commands/transactions/)）。在集群上，段中的每个键都必须与订阅的键位于同一个槽。
 
-刷出失败时，错误在投递流上报告一次。在需要结算的形式上，结算失败的条目保持待处理，之后会被再次投递。
+刷出失败时，错误在投递流上报告一次。在需要结算的形式上，结算失败的条目在组中保持待处理，或留在处理中列表上。[`claiming`](../components/streams/claiming.md) 或 [`reclaim`](../components/streams/reclaim.md) 订阅会再次投递它，列表则由[恢复集合](../components/lists/recovery.md)送回。

@@ -40,6 +40,11 @@ impl Mocks for Connection {
     fn process_command(&self, command: MockCommand) -> Result<Value, Error> {
         let mut queued = self.queued.lock().expect("in-process connection poisoned");
         let name = command.cmd.to_ascii_uppercase();
+        // The other commands meet a refusal in `Server::apply`, which a `MULTI` never reaches.
+        #[cfg(test)]
+        if name == "MULTI" && self.server.refuses(&name) {
+            return Err(server_error("ERR refused by the test"));
+        }
         match (name.as_str(), queued.as_mut()) {
             ("MULTI", Some(_)) => Err(server_error("ERR MULTI calls can not be nested")),
             ("MULTI", None) => {
