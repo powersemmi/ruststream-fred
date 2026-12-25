@@ -345,6 +345,7 @@ mod tests {
         tb.shutdown().await?;
         Ok(())
     }
+
     /// The legacy layout is text, so a payload that is not UTF-8 is refused and never changed.
     #[test]
     fn a_payload_that_is_not_text_is_refused() {

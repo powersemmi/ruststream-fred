@@ -51,7 +51,8 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'rustfmt.toml'
-              # the stand the broker-integration job starts
+              # the broker-integration job's recipe and stand
+              - 'justfile'
               - 'docker-compose.test.yml'
               - '.github/workflows/ci.yml'
             templates:
@@ -451,57 +452,17 @@ jobs:
           # Saved from main only: a pull request reuses main's cache and never replaces it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # The compose file brings up every topology (standalone on 7.x and on 8.4, a 6-node cluster,
-      # and a sentinel set) on host networking, so every node announces and reaches its peers on
-      # 127.0.0.1 - the same addresses the test process uses. `--wait` blocks until every service is
-      # healthy and the one-shot cluster-init has formed the cluster.
-      - name: Start Redis topologies
-        working-directory: ruststream-fred
-        run: docker compose -f docker-compose.test.yml up -d --wait
+      - name: Install just
+        uses: taiki-e/install-action@v2.91.2
+        with:
+          tool: just
 
-      # RUSTSTREAM_REQUIRE_LIVE is this job's contract with the suites: the servers are up, so a
-      # test that skips is a defect rather than a convenience. Without it a gated test returns
-      # before its first assertion and reports ok, which reads exactly like a run that did the
-      # work - and this job gates on four addresses, so it has four ways to go quietly green.
-      # The claiming suite is a run of its own because it reaches a second server: the 8.4
-      # standalone for the mode itself, and the 7.x one for the startup refusal.
-      - name: Run Redis integration tests (standalone + 8.4 + cluster + sentinel)
+      # The recipe brings the compose stand up and down, and sets RUSTSTREAM_REQUIRE_LIVE: with the
+      # servers up, a test that skips is a defect, because a live test that returns early reports ok.
+      - name: Run the tests against every Redis topology
         working-directory: ruststream-fred
-        env:
-          REDIS_TEST_URL: redis://127.0.0.1:6379
-          REDIS_84_TEST_URL: redis://127.0.0.1:6386
-          REDIS_AUTH_TEST_URL: redis://127.0.0.1:6385
-          REDIS_CLUSTER_TEST_URL: 127.0.0.1:7000
-          REDIS_SENTINEL_TEST_URL: 127.0.0.1:26379
-          RUSTSTREAM_REQUIRE_LIVE: "1"
-        run: |
-          cargo test -p ruststream-fred --features json --test suite integration_fred:: -- --test-threads=1
-          cargo test -p ruststream-fred --features json --test suite integration_claiming:: -- --test-threads=1
-          cargo test -p ruststream-fred --features json --test suite integration_pubsub:: -- --test-threads=1
-
-      - name: Run Redis conformance suite
-        working-directory: ruststream-fred
-        env:
-          REDIS_TEST_URL: redis://127.0.0.1:6379
-          RUSTSTREAM_REQUIRE_LIVE: "1"
-        run: |
-          cargo test -p ruststream-fred --features testing,json --test suite conformance_fred:: -- --test-threads=1
-
-      # The suites fed with this crate's own descriptors and publishers. The settlement suite reads
-      # the claiming mode, so it needs the 8.4 standalone beside the 7.x one.
-      - name: Run Redis contract suites
-        working-directory: ruststream-fred
-        env:
-          REDIS_TEST_URL: redis://127.0.0.1:6379
-          REDIS_84_TEST_URL: redis://127.0.0.1:6386
-          RUSTSTREAM_REQUIRE_LIVE: "1"
-        run: |
-          cargo test -p ruststream-fred --features testing,json --test suite conformance_suites:: -- --test-threads=1
-
-      - name: Stop Redis topologies
-        if: always()
-        working-directory: ruststream-fred
-        run: docker compose -f docker-compose.test.yml down -v
+        timeout-minutes: 30
+        run: just test-brokers
 
   docs:
     name: Build site

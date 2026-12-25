@@ -22,7 +22,7 @@ A server keeps what earlier runs left in it, so a run reads keys no other test w
 In the example, `live::url` returns the server's address from `REDIS_TEST_URL`, and the test returns early without one, so `cargo test` passes on a machine with no server.
 A job that stood a server up sets `RUSTSTREAM_REQUIRE_LIVE=1`, and a missing address then fails the test instead of skipping it.
 The repository's stand is `docker-compose.test.yml`, which `just brokers-up` starts.
-`just test-brokers` starts it, runs every suite against it with `RUSTSTREAM_REQUIRE_LIVE=1`, and stops it.
+`just test-brokers` starts it, runs every suite against it with `RUSTSTREAM_REQUIRE_LIVE=1`, then the integration suites without the `testing` feature, and stops it.
 Each topology has a variable of its own:
 
 | Variable | Server | Stand address |
