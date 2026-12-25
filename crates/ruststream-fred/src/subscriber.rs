@@ -27,6 +27,7 @@ use crate::envelope::{EntryBody, Envelope, Meta, RustStream};
 use crate::loopback::Tap;
 use crate::message::RedisMessage;
 use crate::pipeline::{Round, RoundMessage, StreamForm, Window};
+use crate::read_pause::ReadPause;
 use crate::redirect;
 use crate::seek::{EntryId, RedisGroupSeeker};
 use crate::{error::RedisError, stream::ReadMode};
@@ -101,6 +102,8 @@ pub struct RedisSubscriber<Env = RustStream> {
     cursor: String,
     /// Entries fetched but not yet yielded.
     buffer: VecDeque<Entry>,
+    /// The wait before the next read while reads fail.
+    pause: ReadPause,
     /// Bumped by every [`RedisGroupSeeker`] minted off this subscription. Shared, because a seek
     /// can land while this subscriber is parked in a blocking read.
     generation: Arc<AtomicU64>,
@@ -162,6 +165,7 @@ impl<Env: Envelope> RedisSubscriber<Env> {
             delay,
             cursor: RECLAIM_START.to_owned(),
             buffer: VecDeque::new(),
+            pause: ReadPause::default(),
             generation,
             buffer_generation: 0,
             seeker,
@@ -267,8 +271,16 @@ impl<Env: Envelope> RedisSubscriber<Env> {
     }
 
     /// Fetches up to `count` entries into the buffer. A read that timed out with nothing pending
-    /// leaves the buffer empty (the caller loops and reads again).
+    /// leaves the buffer empty (the caller loops and reads again), and so does a read that failed
+    /// as the one before it did: see [`ReadPause`].
     async fn fetch(&mut self, count: u64) -> Result<(), RedisError> {
+        self.pause.wait(&self.connection).await;
+        let read = self.read(count).await;
+        self.pause.note(&self.key, read)
+    }
+
+    /// One read, with what goes with it.
+    async fn read(&mut self, count: u64) -> Result<(), RedisError> {
         // In process the read below cannot block, so the wait it would hold open is taken here,
         // before the sweep, which then finds what came due while it waited.
         #[cfg(feature = "testing")]

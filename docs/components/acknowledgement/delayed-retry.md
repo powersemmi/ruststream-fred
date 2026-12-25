@@ -15,7 +15,8 @@ A stream subscription takes it with [`RedisStream::delayed_retry`](api:ruststrea
 A [`retry_after`](./retry-after.md) then adds the entry to the sorted set with `ZADD`, scored by its due time, with its retry count raised by one.
 The original is acknowledged with `XACK` once the entry is parked.
 Each read of the subscription sweeps the set and appends the entries that are due back onto the stream, each under a new id.
-Nothing about the delay lives in the service, so a restart or a crash loses no retry.
+Nothing about the delay lives in the service, so a parked retry waits in Redis through a restart or a crash.
+The sweep takes an entry out of the set before it writes it to the stream, so a crash between those two commands loses that retry.
 The sweep runs once per read, so the `block` interval sets how late a due entry may come back, and one pass moves at most 128 entries.
 Scores are wall-clock epoch milliseconds, so the clocks of the services that share a set have to agree.
 `ttl` expires a set no retry has refreshed for that long, and it has to exceed the longest delay, or entries are dropped before they are due.

@@ -327,6 +327,12 @@ impl RedisBroker {
     /// Creates a Redis Cluster broker from one or more `host:port` seed nodes.
     ///
     /// Only one reachable node is needed; `fred` discovers the rest of the cluster on connect.
+    ///
+    /// Retry a failed publish from the handler: while the cluster moves a slot, a publish to it
+    /// can fail, and so can an acknowledgement, whose entry a `claiming` or `reclaim`
+    /// subscription or a list recovery set delivers again. Reads of that slot pause and go on
+    /// after the move. A sharded Pub/Sub subscription needs a restart of the service once its
+    /// channel's slot has moved.
     pub fn cluster(nodes: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self::with_topology(Topology::Cluster(
             nodes
@@ -359,6 +365,11 @@ impl RedisBroker {
     /// for an address. A pool the service has already connected is adopted as it is. The config and the
     /// reconnection policy the pool was built from are reused for the dedicated connections
     /// subscriptions read on.
+    ///
+    /// Build a cluster pool with `ConnectionConfig { max_redirections: 0, .. }`. With any other
+    /// value a publish the server refused while a slot moves can be reported as stored, a reply
+    /// can reach the wrong caller and a connection can stop for good, and [`Broker::connect`]
+    /// logs a warning.
     ///
     /// # Examples
     ///

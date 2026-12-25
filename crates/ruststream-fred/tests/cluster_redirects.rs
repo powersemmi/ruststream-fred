@@ -20,10 +20,11 @@ use ruststream_fred::prelude::*;
 use ruststream_fred::{ConnectedRedisBroker, RedisListPublisher, RedisPublisher};
 use ruststream_fred::{PubSubMode, RedisMessage, RedisPubSubPublish};
 use serde::Serialize;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::live;
 use crate::live::cluster::{command, moving};
+use crate::live::log::Log;
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -213,6 +214,106 @@ async fn a_list_subscription_goes_on_after_the_move() {
     let tag = "{redirects-list}";
     let source = RedisList::new(format!("{tag}k")).block(Duration::from_millis(200));
     Box::pin(goes_on(tag, source, |broker| {
+        Producer::List(broker.list_publisher(RedisListPublish::new()))
+    }))
+    .await;
+}
+
+/// How long the slot stays on its way while a subscription reads it: long enough for the pause
+/// between failed reads to grow to its ceiling.
+const ON_ITS_WAY: Duration = Duration::from_secs(14);
+
+/// The longest pause between failed reads, and the margin of one publish and one read.
+const CEILING: Duration = Duration::from_secs(7);
+
+/// Reads a subscription while the slot of its key is on its way, and after: the reads wait, say so
+/// once, and an entry stored after the move is read within the pause's ceiling.
+async fn reads_wait<S>(
+    tag: &'static str,
+    source: S,
+    producer: fn(&ConnectedRedisBroker) -> Producer,
+) where
+    S: SubscriptionSource<ConnectedRedisBroker>,
+{
+    let Some(url) = live::url("REDIS_CLUSTER_TEST_URL") else {
+        return;
+    };
+    let key = format!("{tag}k");
+    let log = Log::default();
+    let _logging = log.capture();
+    moving(&url.clone(), tag, |slot| async move {
+        let broker = Broker::connect(RedisBroker::cluster([url]))
+            .await
+            .expect("connect");
+        let publisher = producer(&broker);
+        let mut subscriber = source.subscribe(&broker).await.expect("subscribe");
+        let mut stream = std::pin::pin!(subscriber.stream());
+
+        slot.begin(slot.source, slot.target).await;
+        let end = Instant::now() + ON_ITS_WAY;
+        let mut failures = Vec::new();
+        while let Ok(item) = timeout_at(end, stream.next()).await {
+            let item = item.expect("the subscription ended");
+            failures.push(item.err().expect("nothing is stored").to_string());
+        }
+        // One report, and one more for each way the failure changed.
+        assert!((1..=3).contains(&failures.len()), "{failures:?}");
+        slot.finish(slot.source, slot.target).await;
+
+        let moved = Instant::now();
+        // The first publish of a client after the move may be refused once.
+        while let Err(err) = publisher.publish(&key, 1).await {
+            assert!(moved.elapsed() < PATIENCE, "{err}");
+        }
+        let message = delivery_within(&mut stream, CEILING)
+            .await
+            .unwrap_or_else(|| panic!("not read within {CEILING:?}: {:#?}", log.lines()));
+        assert_eq!(note_of(&message), 1);
+        let _ = message.ack().await;
+        let said: Vec<String> = log
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("reads "))
+            .collect();
+        assert!((2..=4).contains(&said.len()), "{said:#?}");
+        assert!(said[0].contains("reads are failing"), "{said:#?}");
+        assert!(
+            said.last().is_some_and(|line| line.contains("work again")),
+            "{said:#?}"
+        );
+        // Pauses of 0.1 s doubling to 5 s fit eight reads into those seconds, and a ninth after.
+        let failed: u32 = said
+            .last()
+            .and_then(|line| line.rsplit_once("failed_reads="))
+            .and_then(|(_, count)| count.parse().ok())
+            .expect("the count of failed reads");
+        assert!((7..=10).contains(&failed), "{said:#?}");
+        timeout(PATIENCE, broker.shutdown())
+            .await
+            .expect("shutdown answered")
+            .expect("shutdown");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stream_read_waits_while_its_slot_is_on_the_way() {
+    let tag = "{redirects-stream-wait}";
+    let source = RedisStream::new(format!("{tag}k"))
+        .group("redirects")
+        .consumer("c1")
+        .block(Duration::from_millis(200));
+    Box::pin(reads_wait(tag, source, |broker| {
+        Producer::Stream(broker.publisher())
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_list_read_waits_while_its_slot_is_on_the_way() {
+    let tag = "{redirects-list-wait}";
+    let source = RedisList::new(format!("{tag}k")).block(Duration::from_millis(200));
+    Box::pin(reads_wait(tag, source, |broker| {
         Producer::List(broker.list_publisher(RedisListPublish::new()))
     }))
     .await;

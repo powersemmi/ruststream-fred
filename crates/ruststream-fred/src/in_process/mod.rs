@@ -325,6 +325,24 @@ impl Server {
             .is_some()
     }
 
+    /// How many of the refusals asked for `command` are still to come.
+    #[cfg(test)]
+    pub(crate) fn refusals_left(&self, command: &str) -> usize {
+        self.refusals
+            .lock()
+            .expect("refusals poisoned")
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(command))
+            .map(|(_, left)| left)
+            .sum()
+    }
+
+    /// Takes back every refusal.
+    #[cfg(test)]
+    pub(crate) fn accept_all(&self) {
+        self.refusals.lock().expect("refusals poisoned").clear();
+    }
+
     /// Marks the server closed: every later command is refused, and a waiting read returns.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);

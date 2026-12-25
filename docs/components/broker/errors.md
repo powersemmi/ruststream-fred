@@ -17,7 +17,7 @@ The `fred` error behind it is its `source`, so the client library's types stay o
 | Variant | When |
 |---|---|
 | `Connect` | the address could not be parsed, the server did not answer, or the login was refused |
-| `Publish` | the server refused a write, such as a list push to a key that holds a stream (`WRONGTYPE`) |
+| `Publish` | the server refused a write, such as a list push to a key that holds a stream (`WRONGTYPE`), or a write to a slot a [cluster](./cluster.md#while-slots-move) is moving |
 | `Subscribe` | a consumer group could not be created, or a subscription could not open |
 | `Stream` | a stream read or an acknowledgement failed |
 | `ShutDown` | a publisher, a delivery or a transaction was used after the broker [shut down](./shutdown.md) |

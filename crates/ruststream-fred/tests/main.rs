@@ -33,6 +33,7 @@ mod pipeline_pubsub;
 mod pipeline_stream;
 mod preludes;
 mod publish_options;
+mod read_pause;
 mod reconnect_live;
 mod redelivery_per_form;
 mod retry_declaration;

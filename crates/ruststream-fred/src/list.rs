@@ -50,6 +50,7 @@ use crate::loopback::{InFlight, Loopback, Tap};
 use crate::partition::{RedisPublishOptions, resolved_headers};
 use crate::pipeline::{ListForm, Round, RoundMessage, Window};
 use crate::publisher::joins_round;
+use crate::read_pause::ReadPause;
 use crate::recovery::{self, RecoveryConfig};
 use crate::redirect;
 use crate::{error::RedisError, message::PARTITION_KEY_HEADER};
@@ -609,6 +610,8 @@ pub(crate) struct ListWire<Env> {
     block: Duration,
     envelope: Env,
     recovery: Option<RecoveryConfig>,
+    /// The wait before the next read while reads fail.
+    pause: ReadPause,
     /// The subscription's registration with the in-process server; empty on a real connection.
     tap: Tap,
     /// What every delivery carries back to settle itself.
@@ -655,6 +658,7 @@ impl<Env: Envelope> ListWire<Env> {
             block,
             envelope,
             recovery,
+            pause: ReadPause::default(),
             tap,
             shared,
         }
@@ -685,7 +689,14 @@ impl<Env: Envelope> ListWire<Env> {
     /// Blocks for the next entry, returning `None` when the pop times out (the caller loops). When
     /// recovery is enabled, first returns any orphaned entries to the main list so this same pop can
     /// pick them up.
-    async fn next_entry(&self) -> Result<Option<RedisListMessage<Env>>, RedisError> {
+    async fn next_entry(&mut self) -> Result<Option<RedisListMessage<Env>>, RedisError> {
+        self.pause.wait(&self.connection).await;
+        let read = self.read_entry().await;
+        self.pause.note(&self.key, read)
+    }
+
+    /// One read of [`next_entry`](Self::next_entry).
+    async fn read_entry(&self) -> Result<Option<RedisListMessage<Env>>, RedisError> {
         // In process the pop below cannot block, so its wait is taken here, before the recovery
         // sweep, which then finds what went stale while it waited.
         #[cfg(feature = "testing")]
@@ -778,7 +789,22 @@ impl<Env: Envelope> ListWire<Env> {
     /// pipeline, and keeps `BLMOVE` for waiting on an empty queue; a simple list pops with
     /// `RPOP key count` and waits with `BRPOP`. Both read the right end, the end a producer's
     /// `LPUSH` makes the oldest.
-    async fn claim(&self, count: usize, into: &mut VecDeque<Claimed>) -> Result<(), RedisError> {
+    async fn claim(
+        &mut self,
+        count: usize,
+        into: &mut VecDeque<Claimed>,
+    ) -> Result<(), RedisError> {
+        self.pause.wait(&self.connection).await;
+        let read = self.claim_once(count, into).await;
+        self.pause.note(&self.key, read)
+    }
+
+    /// One read of [`claim`](Self::claim).
+    async fn claim_once(
+        &self,
+        count: usize,
+        into: &mut VecDeque<Claimed>,
+    ) -> Result<(), RedisError> {
         // The read connection is the subscription's own, so the broker's shutdown does not close
         // it: a read after the shutdown refuses here instead of delivering past it.
         self.connection.ensure_open()?;
@@ -1051,7 +1077,7 @@ impl<Env: Envelope> Subscriber for ListWire<Env> {
     type Error = RedisError;
 
     fn stream(&mut self) -> impl Stream<Item = Result<Self::Message, Self::Error>> + Send + '_ {
-        unfold(&*self, |s| async move {
+        unfold(self, |s| async move {
             loop {
                 match s.next_entry().await {
                     Ok(Some(msg)) => return Some((Ok(msg), s)),
@@ -1551,6 +1577,8 @@ mod tests {
     use ruststream::testing::InProcess;
     #[cfg(feature = "testing")]
     use ruststream::{Broker, ConnectedBroker};
+    #[cfg(feature = "testing")]
+    use tokio::time::{Instant, timeout_at};
 
     /// An entry a later `LMOVE` of the pipeline moved is on the processing list, whatever an
     /// earlier one was answered with.
@@ -1561,7 +1589,7 @@ mod tests {
             .connect_in_process()
             .await
             .expect("connect");
-        let wire = broker
+        let mut wire = broker
             .open_list(RedisList::new("jobs").reliable())
             .await
             .expect("open");
@@ -1584,7 +1612,7 @@ mod tests {
             .connect_in_process()
             .await
             .expect("connect");
-        let wire = broker
+        let mut wire = broker
             .open_list(RedisList::new("jobs").reliable())
             .await
             .expect("open");
@@ -1614,7 +1642,7 @@ mod tests {
             let broker = Broker::connect(RedisBroker::cluster([url]))
                 .await
                 .expect("connect");
-            let wire = broker
+            let mut wire = broker
                 .open_list(RedisList::new(key.clone()).reliable())
                 .await
                 .expect("open");
@@ -1633,6 +1661,39 @@ mod tests {
             broker.shutdown().await.expect("shutdown");
         })
         .await;
+    }
+
+    /// The claim of a `.pipeline()` and of an `.atomic()` subscription waits as every read does.
+    #[cfg(feature = "testing")]
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_pipelined_claim_waits() {
+        let broker = RedisBroker::standalone("redis://127.0.0.1:6379")
+            .connect_in_process()
+            .await
+            .expect("connect");
+        let mut wire = broker
+            .open_list(RedisList::new("jobs").reliable())
+            .await
+            .expect("open");
+        broker.in_process("refuse").refuse("LMOVE", 1000);
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut claimed = VecDeque::new();
+        let mut failures = 0;
+        for _ in 0..1000 {
+            let pool = broker.pool_handle().expect("live pool");
+            let _: i64 = pool.lpush("jobs", "1").await.expect("lpush");
+            match timeout_at(end, wire.claim(1, &mut claimed)).await {
+                Ok(Err(_)) => failures += 1,
+                Ok(Ok(())) => {}
+                Err(_) => break,
+            }
+        }
+        assert_eq!(failures, 1);
+        // The reads of ten seconds of failure: at 0, 0.1, 0.3, 0.7, 1.5, 3.1 and 6.3.
+        assert_eq!(
+            1000 - broker.in_process("refusals").refusals_left("LMOVE"),
+            7
+        );
     }
 
     #[test]
