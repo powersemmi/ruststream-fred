@@ -2,15 +2,19 @@
 //! owner has shut it down, and the connection a subscription reads on.
 
 use std::mem;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fred::clients::{Client, Pool};
 use fred::interfaces::{ClientInterface, ClientLike};
 use fred::types::ClientUnblockFlag;
+use futures::future::select;
 use ruststream::AckError;
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until};
 
 use crate::error::RedisError;
 
@@ -27,6 +31,8 @@ pub(crate) struct Connection {
     // Why a runtime flag: handles aliasing the connection outlive the consuming shutdown, which
     // the owner's typestate cannot reach.
     closed: AtomicBool,
+    /// Wakes a subscription that waits out a failed read, so the shutdown does not wait with it.
+    closing: Notify,
 }
 
 impl Connection {
@@ -34,6 +40,7 @@ impl Connection {
         Arc::new(Self {
             pool,
             closed: AtomicBool::new(false),
+            closing: Notify::new(),
         })
     }
 
@@ -75,6 +82,18 @@ impl Connection {
     /// Marks the connection shut down; every later [`live`](Self::live) refuses.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.closing.notify_waiters();
+    }
+
+    /// Waits until `deadline`, or until the shutdown if that comes first.
+    pub(crate) async fn sleep_until_or_closed(&self, deadline: Instant) {
+        let mut closing = pin!(self.closing.notified());
+        // Registered before the flag is read, so a shutdown in between is not missed.
+        closing.as_mut().enable();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        select(closing, pin!(sleep_until(deadline))).await;
     }
 
     pub(crate) fn is_closed(&self) -> bool {

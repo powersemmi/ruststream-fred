@@ -21,6 +21,13 @@ Each subscription's own connection is built from the pool's config and reconnect
 The [generated document](../asyncapi/server.md) reports no host for such a broker, because the address sits inside the pool's own config.
 A [`TestApp`](../testing/index.md) test runs the same app in process: it reads the pool's size and config and dials nothing.
 
+## On a cluster
+
+Build a cluster pool with `ConnectionConfig { max_redirections: 0, .. }`.
+With any other value, a publish the server refused while a slot moves can be reported as stored, a reply can reach the wrong caller, and a connection can stop for good.
+The broker logs the warning `this cluster pool follows redirects` when the service starts with such a pool.
+[While slots move](./cluster.md#while-slots-move) lists what a service sees with the setting in place.
+
 ## Example
 
 The dependency line:
