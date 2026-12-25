@@ -11,12 +11,12 @@
 //! stream would deliver it on.
 //!
 //! The model keeps Redis's semantics for what the crate relies on: key types and `WRONGTYPE`,
-//! consumer groups with a cursor, a pending entries list and delivery counts, `XAUTOCLAIM` and
-//! `XREADGROUP ... CLAIM` at an idle threshold, lists popped by one consumer, sorted sets, key
-//! expiry, `PUBLISH` to every subscription of the channel and every `PSUBSCRIBE` glob that
-//! matches it, `MULTI` / `EXEC`, and on a cluster topology the refusal of a command or a
-//! transaction that spans hash slots. It runs no scripts: `EVAL`, `EVALSHA` and `FCALL` are
-//! refused, and so is a command it does not know.
+//! consumer groups with a cursor, a pending entries list and delivery counts, `XAUTOCLAIM`,
+//! `XCLAIM` and `XREADGROUP ... CLAIM` at an idle threshold, lists popped by one consumer,
+//! sorted sets, key expiry, `PUBLISH` to every subscription of the channel and every
+//! `PSUBSCRIBE` glob that matches it, `MULTI` / `EXEC`, and on a cluster topology the refusal of a
+//! command or a transaction that spans hash slots. The one script it runs is the renewal script
+//! this crate sends; any other script or function is refused, and so is a command it does not know.
 //!
 //! Time is the test's clock: entry ids, idle times and the scores the delay queue and the list
 //! recovery write are read off it, so a paused clock holds them and
@@ -27,6 +27,7 @@ mod connection;
 mod glob;
 mod keyspace;
 mod lists;
+mod scripts;
 mod streams;
 
 pub(crate) use glob::matches as glob_matches;
@@ -131,6 +132,8 @@ pub(crate) struct State {
     stream_owed: HashMap<(Bytes, Bytes), BTreeSet<Id>>,
     /// Per stream and group, the pending entries a claiming reader may take now.
     claim_due: HashMap<(Bytes, Bytes), BTreeSet<Id>>,
+    /// Whether the renewal script is in the script cache.
+    renewal_loaded: bool,
     /// Per list, how many of its elements are counted in flight.
     list_owed: HashMap<Bytes, usize>,
     /// Per stream, the delayed entries a sweep took off their queue and is about to add back.

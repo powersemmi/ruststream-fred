@@ -69,16 +69,26 @@ impl FromStr for Id {
     }
 }
 
+mod claims;
+
 type Fields = Arc<Vec<(Bytes, Bytes)>>;
 
 /// One entry of a group's pending entries list.
 #[derive(Debug, Clone)]
 struct Pending {
     consumer: Bytes,
-    /// When it was last delivered.
+    /// When it was last delivered or claimed.
     at: Instant,
+    /// The idle time it already had at `at`, set by `XCLAIM .. IDLE`.
+    backdated: Duration,
     /// How many times it has been delivered.
     count: u64,
+}
+
+impl Pending {
+    fn idle(&self, now: Instant) -> Duration {
+        now.duration_since(self.at).saturating_add(self.backdated)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -601,7 +611,7 @@ impl State {
             let mut stale: Vec<(Id, Duration)> = group
                 .pending
                 .iter()
-                .map(|(id, pending)| (*id, now.duration_since(pending.at)))
+                .map(|(id, pending)| (*id, pending.idle(now)))
                 .filter(|(_, idle)| *idle >= min_idle)
                 .collect();
             // The longest idle first.
@@ -615,6 +625,7 @@ impl State {
                 let before = pending.count;
                 pending.count += 1;
                 pending.at = now;
+                pending.backdated = Duration::ZERO;
                 pending.consumer = consumer.clone();
                 let mut entry = entry_value(id, fields);
                 entry.push(Value::Integer(millis(idle)));
@@ -642,6 +653,7 @@ impl State {
                     Pending {
                         consumer: consumer.clone(),
                         at: now,
+                        backdated: Duration::ZERO,
                         count: 1,
                     },
                 );
@@ -655,7 +667,7 @@ impl State {
             delivered.push(id);
         }
         self.handed_out(
-            server, key, group_name, consumer, &claimed, &delivered, noack, now,
+            server, key, group_name, consumer, &claimed, &delivered, noack,
         );
         Ok(replies)
     }
@@ -672,7 +684,6 @@ impl State {
         claimed: &[Id],
         delivered: &[Id],
         noack: bool,
-        now: Instant,
     ) {
         let registered = self.registered(key, group, consumer);
         let slot = (key.clone(), group.clone());
@@ -701,158 +712,11 @@ impl State {
             server.schedule(min_idle, move |server| {
                 {
                     let mut state = server.lock();
-                    state.claim_came_due(server, &key, &group, id, now);
+                    state.claim_came_due(server, &key, &group, id);
                 }
                 server.changed.notify_waiters();
             });
         }
-    }
-
-    /// Times every entry pending in `group` to come due for a reader that claims at `min_idle`:
-    /// one idle long enough already is due now.
-    pub(super) fn arm_claims(
-        &mut self,
-        server: &Server,
-        key: &Bytes,
-        group: &Bytes,
-        min_idle: Duration,
-    ) {
-        let now = Server::now();
-        let pending: Vec<(Id, Instant)> = self
-            .keys
-            .stream(key, now)
-            .ok()
-            .flatten()
-            .and_then(|stream| stream.groups.get(group))
-            .map(|group| {
-                group
-                    .pending
-                    .iter()
-                    .map(|(id, pending)| (*id, pending.at))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (id, at) in pending {
-            let idle = now.duration_since(at);
-            if idle >= min_idle {
-                self.claim_came_due(server, key, group, id, at);
-            } else {
-                let (key, group) = (key.clone(), group.clone());
-                server.schedule(min_idle.saturating_sub(idle), move |server| {
-                    {
-                        let mut state = server.lock();
-                        state.claim_came_due(server, &key, &group, id, at);
-                    }
-                    server.changed.notify_waiters();
-                });
-            }
-        }
-    }
-
-    /// Marks a pending entry claimable, when it is still pending from the delivery at `at`, and
-    /// counts the delivery a claiming reader owes it.
-    fn claim_came_due(&mut self, server: &Server, key: &Bytes, group: &Bytes, id: Id, at: Instant) {
-        let now = Server::now();
-        let still = self
-            .keys
-            .stream(key, now)
-            .ok()
-            .flatten()
-            .and_then(|stream| stream.groups.get(group))
-            .and_then(|group| group.pending.get(&id))
-            .is_some_and(|pending| pending.at == at);
-        if !still {
-            return;
-        }
-        let slot = (key.clone(), group.clone());
-        self.claim_due.entry(slot.clone()).or_default().insert(id);
-        let readers = self.group_readers(key, group);
-        if readers.any
-            && readers.claim.is_some()
-            && self.stream_owed.entry(slot).or_default().insert(id)
-        {
-            server.owe(1);
-        }
-    }
-
-    /// `XAUTOCLAIM key group consumer min-idle start [COUNT n] [JUSTID]`.
-    pub(super) fn xautoclaim(
-        &mut self,
-        server: &Server,
-        args: &mut Args<'_>,
-        now: Instant,
-    ) -> Result<Value, Error> {
-        let key = args.bytes()?;
-        let group_name = args.bytes()?;
-        let consumer = args.bytes()?;
-        let min_idle = Duration::from_millis(args.int()?.unsigned_abs());
-        let start: Id = args.text()?.parse()?;
-        let mut count = 100;
-        let mut just_id = false;
-        while args.left() > 0 {
-            if args.word("COUNT") {
-                count = usize::try_from(args.int()?).unwrap_or(0);
-            } else if args.word("JUSTID") {
-                just_id = true;
-            } else {
-                return Err(syntax());
-            }
-        }
-        let stream = self
-            .keys
-            .stream_mut(&key, now, false)?
-            .ok_or_else(|| no_group(&key, &group_name, "XAUTOCLAIM"))?;
-        let group = stream
-            .groups
-            .get_mut(&group_name)
-            .ok_or_else(|| no_group(&key, &group_name, "XAUTOCLAIM"))?;
-        group.consumers.insert(consumer.clone());
-        let candidates: Vec<Id> = group
-            .pending
-            .range(start..)
-            .filter(|(_, pending)| now.duration_since(pending.at) >= min_idle)
-            .map(|(id, _)| *id)
-            .collect();
-        let mut claimed = Vec::new();
-        let mut replies = Vec::new();
-        let mut deleted = Vec::new();
-        let mut next = Id::default();
-        for id in candidates {
-            if claimed.len() >= count {
-                next = id;
-                break;
-            }
-            let Some(fields) = stream.entries.get(&id) else {
-                group.pending.remove(&id);
-                deleted.push(id.text());
-                continue;
-            };
-            let pending = group.pending.get_mut(&id).expect("listed above");
-            pending.count += 1;
-            pending.at = now;
-            pending.consumer = consumer.clone();
-            replies.push(if just_id {
-                id.text()
-            } else {
-                Value::Array(entry_value(id, fields))
-            });
-            claimed.push(id);
-        }
-        self.handed_out(
-            server,
-            &key,
-            &group_name,
-            &consumer,
-            &claimed,
-            &[],
-            false,
-            now,
-        );
-        Ok(Value::Array(vec![
-            next.text(),
-            Value::Array(replies),
-            Value::Array(deleted),
-        ]))
     }
 
     /// `XPENDING key group`, or the extended form `XPENDING key group [IDLE min] start end count
@@ -917,14 +781,14 @@ impl State {
                     consumer
                         .as_ref()
                         .is_none_or(|name| pending.consumer == *name)
-                        && now.duration_since(pending.at) >= min_idle
+                        && pending.idle(now) >= min_idle
                 })
                 .take(count)
                 .map(|(id, pending)| {
                     Value::Array(vec![
                         id.text(),
                         bulk(pending.consumer.clone()),
-                        Value::Integer(millis(now.duration_since(pending.at))),
+                        Value::Integer(millis(pending.idle(now))),
                         Value::Integer(i64::try_from(pending.count).unwrap_or(i64::MAX)),
                     ])
                 })

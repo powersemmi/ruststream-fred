@@ -11,6 +11,8 @@ mod connection;
 mod delay;
 mod error;
 #[cfg(feature = "testing")]
+mod hold;
+#[cfg(feature = "testing")]
 mod in_process;
 mod loopback;
 mod message;
