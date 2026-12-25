@@ -27,9 +27,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use fred::clients::{Client, Pool};
 use fred::error::{Error, ErrorKind};
-use fred::interfaces::{KeysInterface, ListInterface, SortedSetsInterface};
+use fred::interfaces::{ClientLike, KeysInterface, ListInterface, SortedSetsInterface};
 use fred::types::Value;
 use fred::types::lists::LMoveDirection;
+use fred::util::redis_keyslot;
 use futures::Stream;
 use futures::stream::unfold;
 #[cfg(feature = "asyncapi")]
@@ -48,7 +49,7 @@ use crate::connection::{Connection, ReadConnection, pick};
 use crate::envelope::{Body, Envelope, EnvelopeChoice, Inherited, RustStream};
 use crate::loopback::{InFlight, Loopback, Tap};
 use crate::partition::{RedisPublishOptions, resolved_headers};
-use crate::pipeline::{ListForm, Round, RoundMessage, Window};
+use crate::pipeline::{ListForm, Round, RoundMessage, Window, transaction_edge};
 use crate::publisher::joins_round;
 use crate::read_pause::ReadPause;
 use crate::recovery::{self, RecoveryConfig};
@@ -848,12 +849,26 @@ impl<Env: Envelope> ListWire<Env> {
     /// Every reply is read: an entry any of them moved is on the processing list now and has to be
     /// delivered. An empty answer is a pop that found the queue dry, and a producer may push
     /// between two of them.
+    ///
+    /// On a cluster the pipeline is one `MULTI` / `EXEC`. The client answers a whole pipeline with
+    /// a single error once a redirect refused any command of it, so what the others moved would
+    /// stay on the processing list unseen; a block the redirect refuses has moved nothing.
     async fn claim_pipelined(
         &self,
         count: usize,
         into: &mut VecDeque<Claimed>,
     ) -> Result<Option<Error>, RedisError> {
-        let claims = self.reader.client().pipeline();
+        let client = self.reader.client();
+        let block = client
+            .is_clustered()
+            .then(|| redis_keyslot(self.key.as_bytes()));
+        let claims = client.pipeline();
+        if let Some(slot) = block {
+            claims
+                .custom::<(), Value>(transaction_edge("MULTI", slot), Vec::new())
+                .await
+                .map_err(RedisError::stream)?;
+        }
         for _ in 0..count {
             claims
                 .lmove::<(), _, _>(
@@ -865,10 +880,26 @@ impl<Env: Envelope> ListWire<Env> {
                 .await
                 .map_err(RedisError::stream)?;
         }
+        if let Some(slot) = block {
+            claims
+                .custom::<(), Value>(transaction_edge("EXEC", slot), Vec::new())
+                .await
+                .map_err(RedisError::stream)?;
+        }
         let mut refused = None;
-        for reply in claims.try_all::<Value>().await {
+        for (at, reply) in claims.try_all::<Value>().await.into_iter().enumerate() {
             match reply {
-                Ok(Value::Null) => {}
+                // The `OK` of the `MULTI`.
+                Ok(_) if block.is_some() && at == 0 => {}
+                Ok(Value::Null | Value::Queued) => {}
+                // What the block moved.
+                Ok(Value::Array(moved)) if block.is_some() => {
+                    for value in moved.into_iter().filter(|value| !value.is_null()) {
+                        into.push_back((value_bytes(value)?, None));
+                    }
+                }
+                // Inside a block too: with its `MULTI` refused, as by an ACL, each `LMOVE` runs on
+                // its own.
                 Ok(value) => into.push_back((value_bytes(value)?, None)),
                 Err(error) => {
                     refused.get_or_insert(error);
@@ -1557,8 +1588,8 @@ pub(crate) async fn push(
         .pexpire(key, ttl_millis(ttl), None)
         .await
         .map_err(RedisError::publish)?;
-    // Each command is answered on its own, and a slot can move between the two: only the one
-    // that was refused runs again, so the entry is never pushed twice.
+    // The client answers a pipeline a redirect refused any command of with that one error, so a
+    // slot handed over between the two commands has the entry pushed twice.
     let mut replies = pipeline.try_all::<Value>().await.into_iter();
     let pushed = replies.next().unwrap_or_else(unanswered);
     let expired = replies.next().unwrap_or_else(unanswered);
@@ -1601,7 +1632,7 @@ mod tests {
     #[cfg(feature = "testing")]
     use crate::captured_log::Log;
     #[cfg(feature = "testing")]
-    use crate::live_cluster::moving;
+    use crate::live_cluster::{command, moving};
     #[cfg(feature = "testing")]
     use ruststream::testing::InProcess;
     #[cfg(feature = "testing")]
@@ -1627,6 +1658,52 @@ mod tests {
             let _: i64 = pool.lpush("jobs", job).await.expect("lpush");
         }
         broker.in_process("refuse").refuse("LMOVE", 1);
+        let mut claimed = VecDeque::new();
+        wire.claim(3, &mut claimed).await.expect("claim");
+        let claimed: Vec<_> = claimed.iter().map(|(value, _)| value.clone()).collect();
+        assert_eq!(claimed, [Bytes::from("1"), Bytes::from("2")]);
+    }
+
+    /// On a cluster the claim is one `MULTI` / `EXEC`, and what it moved is in the last reply.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_claim_on_a_cluster_delivers_what_its_block_moved() {
+        let broker = RedisBroker::cluster(["127.0.0.1:7000"])
+            .connect_in_process()
+            .await
+            .expect("connect");
+        let mut wire = broker
+            .open_list(RedisList::new("{jobs}").reliable())
+            .await
+            .expect("open");
+        let pool = broker.pool_handle().expect("live pool");
+        for job in ["1", "2"] {
+            let _: i64 = pool.lpush("{jobs}", job).await.expect("lpush");
+        }
+        let mut claimed = VecDeque::new();
+        wire.claim(3, &mut claimed).await.expect("claim");
+        let claimed: Vec<_> = claimed.iter().map(|(value, _)| value.clone()).collect();
+        assert_eq!(claimed, [Bytes::from("1"), Bytes::from("2")]);
+    }
+
+    /// A user whose ACL has no `MULTI` gets the block's commands run one by one, each answered with
+    /// what it moved: those entries are on the processing list, so they are delivered.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_claim_on_a_cluster_that_refuses_multi_delivers_what_it_moved() {
+        let broker = RedisBroker::cluster(["127.0.0.1:7000"])
+            .connect_in_process()
+            .await
+            .expect("connect");
+        let mut wire = broker
+            .open_list(RedisList::new("{jobs}").reliable())
+            .await
+            .expect("open");
+        let pool = broker.pool_handle().expect("live pool");
+        for job in ["1", "2"] {
+            let _: i64 = pool.lpush("{jobs}", job).await.expect("lpush");
+        }
+        broker.in_process("refuse").refuse("MULTI", 1);
         let mut claimed = VecDeque::new();
         wire.claim(3, &mut claimed).await.expect("claim");
         let claimed: Vec<_> = claimed.iter().map(|(value, _)| value.clone()).collect();
@@ -1676,7 +1753,7 @@ mod tests {
                 .await
                 .expect("open");
             let pool = broker.pool_handle().expect("live pool");
-            let processing = format!("{{{key}}}:processing");
+            let processing = format!("{key}{PROCESSING_SUFFIX}");
             for left in [key.clone(), processing] {
                 let _: i64 = pool.del(left).await.expect("del");
             }
@@ -1687,6 +1764,60 @@ mod tests {
             wire.claim(2, &mut claimed).await.expect("no refusal");
             let claimed: Vec<_> = claimed.iter().map(|(value, _)| value.clone()).collect();
             assert_eq!(claimed, [Bytes::from("1")]);
+            broker.shutdown().await.expect("shutdown");
+        })
+        .await;
+    }
+
+    /// The keys of a pipelined claim leave their node between two of its commands: what the first
+    /// commands moved is delivered, and nothing stays behind on the processing list.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_claim_a_move_cuts_short_delivers_what_it_moved() {
+        // More commands than the server reads at once, so the move gets in between.
+        const COUNT: usize = 5000;
+        let Ok(url) = std::env::var("REDIS_CLUSTER_TEST_URL") else {
+            assert!(
+                std::env::var("RUSTSTREAM_REQUIRE_LIVE").is_err(),
+                "RUSTSTREAM_REQUIRE_LIVE is set, so REDIS_CLUSTER_TEST_URL has to be"
+            );
+            return;
+        };
+        let tag = "{redirects-cut-claims}";
+        let key = format!("{tag}k");
+        moving(&url.clone(), tag, |slot| async move {
+            let broker = Broker::connect(RedisBroker::cluster([url]))
+                .await
+                .expect("connect");
+            let mut wire = broker
+                .open_list(RedisList::new(key.clone()).reliable())
+                .await
+                .expect("open");
+            let pool = broker.pool_handle().expect("live pool");
+            let processing = format!("{key}{PROCESSING_SUFFIX}");
+            for left in [key.clone(), processing.clone()] {
+                let _: i64 = pool.del(left).await.expect("del");
+            }
+            let jobs: Vec<String> = (0..COUNT).map(|job| job.to_string()).collect();
+            let _: i64 = pool.lpush(key.as_str(), jobs).await.expect("lpush");
+            // With both keys present the old owner still serves the claim.
+            let _: i64 = pool
+                .lpush(processing.as_str(), "held")
+                .await
+                .expect("lpush");
+            slot.mark(slot.source, slot.target).await;
+            let owner = &slot.masters[slot.source].client;
+            let move_under_the_claim = async {
+                while command::<usize>(owner, &["LLEN", &processing]).await == 1 {}
+                slot.finish(slot.source, slot.target).await;
+            };
+            let mut claimed = VecDeque::new();
+            let (read, ()) = tokio::join!(wire.claim(COUNT, &mut claimed), move_under_the_claim);
+            let client = pick(&pool);
+            let moved: usize = redirect::once(|| client.llen(processing.as_str()))
+                .await
+                .expect("llen");
+            assert_eq!(claimed.len(), moved - 1, "the read answered {read:?}");
             broker.shutdown().await.expect("shutdown");
         })
         .await;

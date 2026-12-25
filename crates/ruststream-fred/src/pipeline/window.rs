@@ -59,7 +59,7 @@ impl Segment {
 /// `MULTI` and `EXEC` are sent as plain commands inside the window's pipeline: `fred`'s own
 /// transaction waits for its reply before the client sends anything else, which would cost the
 /// window a round trip per segment.
-fn transaction_edge(name: &'static str, slot: u16) -> CustomCommand {
+pub(crate) fn transaction_edge(name: &'static str, slot: u16) -> CustomCommand {
     CustomCommand::new_static(name, ClusterHash::Custom(slot), false)
 }
 

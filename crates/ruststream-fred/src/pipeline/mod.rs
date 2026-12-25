@@ -51,7 +51,7 @@ pub(crate) use forms::{ListForm, PubSubForm, StreamForm};
 pub use message::RoundMessage;
 pub(crate) use rounds::Rounds;
 pub use source::PipelinedSubscriber;
-pub(crate) use window::{Form, Owner, Round, Segment, Window};
+pub(crate) use window::{Form, Owner, Round, Segment, Window, transaction_edge};
 
 /// A subscription source with a window, as the `.pipeline()` mount step makes it.
 ///

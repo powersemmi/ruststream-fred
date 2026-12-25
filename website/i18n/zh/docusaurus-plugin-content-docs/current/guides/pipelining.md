@@ -86,7 +86,7 @@ import TabItem from '@theme/TabItem';
 这次读取的投递全部结算之后，窗口才发出，所以在负载下一次往返就能带走整批拉取的条目。
 在消息稀少时，最后一个处理器一返回，窗口就发出。
 发送失败只报告一次，带有订阅以及它携带的命令数和结算数。
-`XACK` 失败的条目保持待处理，会被再次投递。
+`XACK` 失败的条目保持待处理，由 [`claiming`](../components/streams/claiming.md) 或 [`reclaim`](../components/streams/reclaim.md) 订阅再次投递。
 
 批处理器从自己的上下文 `ctx.context(keys::Pipeline)` 取得轮次，只有当批中的每个条目都被确认时，它的命令才会发出（[Flush](../components/pipelining/flush.md)）。
 
