@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example redis_pubsub_sharded --features testing
-//! cargo run --example redis_pubsub_sharded --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! cargo run --example redis_pubsub_sharded --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_fred::pubsub::prelude::*;

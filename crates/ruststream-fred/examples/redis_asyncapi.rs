@@ -3,7 +3,7 @@
 //! tests read the document the app generates.
 //!
 //! ```text
-//! cargo run --example redis_asyncapi --features asyncapi -- asyncapi gen
+//! REDIS_PASSWORD=workerpass cargo run --example redis_asyncapi --features asyncapi -- asyncapi gen
 //! cargo test --example redis_asyncapi --features asyncapi
 //! ```
 
@@ -79,7 +79,8 @@ fn service(broker: RedisBroker) -> impl App<State = ()> {
 
 #[ruststream::app]
 fn app() -> impl App<State = ()> {
-    let password = env::var("REDIS_PASSWORD").unwrap_or_default();
+    let password = env::var("REDIS_PASSWORD")
+        .expect("REDIS_PASSWORD holds the password of the ACL user `worker`");
     service(broker(&password))
 }
 // --8<-- [end:app]

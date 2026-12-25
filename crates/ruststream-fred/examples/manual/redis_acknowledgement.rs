@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example manual_redis_acknowledgement --features testing
-//! cargo run --example manual_redis_acknowledgement --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example manual_redis_acknowledgement --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;

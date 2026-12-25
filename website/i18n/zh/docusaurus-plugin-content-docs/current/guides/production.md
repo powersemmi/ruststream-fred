@@ -18,6 +18,7 @@ import TabItem from '@theme/TabItem';
 ```
 
 部署环境通过环境变量提供地址和凭据，所以源码中没有任何密钥。
+任何一个变量未设置时，服务在启动阶段就会失败，错误信息会指出该变量的名称。
 [`credentials`](../components/broker/authentication.md) 设置一个 ACL 用户及其密码，它适用于每种拓扑。
 集群和 Sentinel 组的种子列表不带密码，所以这是为它们认证的唯一方式。
 在单机服务器上，它优先于写在 URL 中的用户和密码。

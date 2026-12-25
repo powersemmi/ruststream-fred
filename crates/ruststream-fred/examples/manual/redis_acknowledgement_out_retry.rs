@@ -3,10 +3,12 @@
 //!
 //! ```text
 //! cargo test --example manual_redis_acknowledgement_out_retry --features testing
-//! cargo run --example manual_redis_acknowledgement_out_retry --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example manual_redis_acknowledgement_out_retry --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -46,6 +48,10 @@ struct AppState {
 /// How long a payment the fraud check timed out on waits before it is screened again.
 const RECHECK: Duration = Duration::from_secs(10);
 
+/// How many times a payment is screened before it is left unscreened. A retry copy is a
+/// `PUBLISH`, and so would a dead letter be, which nobody may hear: the cap alone ends the loop.
+const TRIES: NonZeroU32 = nonzero!(5);
+
 /// Screens every payment announced on a `payments.*` channel.
 struct Screen;
 
@@ -80,6 +86,7 @@ fn app() -> impl App<State = AppState> {
             // The copy is `PUBLISH`ed on `payments.retry`, which the pattern reads again.
             let payments = RedisPubSubPattern::new("payments.*");
             b.include(subscriber(payments, Screen).build())
+                .max_attempts(TRIES)
                 .out_retry(Publish::default())
                 .to("payments.retry")
         })
@@ -146,5 +153,29 @@ mod tests {
             refused.to_string().contains("names no destination"),
             "{refused}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_payment_never_screened_is_left_after_five_tries() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        tb.broker::<RedisBroker>()
+            .message(&TIMES_OUT)
+            .to("payments.eu")
+            .publish()
+            .await?;
+
+        for _ in 0..6 {
+            tb.advance(RECHECK).await?;
+        }
+
+        tb.broker::<RedisBroker>()
+            .subscriber("payments.*")
+            .assert_called(5);
+        // The fifth try sends no copy, and the payment ends there.
+        tb.broker::<RedisBroker>()
+            .published::<Payment>("payments.retry")
+            .assert_called(4);
+        tb.shutdown().await?;
+        Ok(())
     }
 }

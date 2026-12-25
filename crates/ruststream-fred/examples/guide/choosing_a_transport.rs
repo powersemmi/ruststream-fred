@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! docker run -p 6379:6379 redis:8.4
-//! cargo run --example guide_choosing_a_transport --features testing -- run
+//! cargo run --example guide_choosing_a_transport --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_fred::prelude::*;

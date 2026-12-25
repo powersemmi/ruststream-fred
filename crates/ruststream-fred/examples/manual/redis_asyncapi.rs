@@ -2,7 +2,7 @@
 //! and `main` is written by hand.
 //!
 //! ```text
-//! cargo run --example manual_redis_asyncapi --features asyncapi -- asyncapi gen
+//! REDIS_PASSWORD=workerpass cargo run --example manual_redis_asyncapi --features asyncapi -- asyncapi gen
 //! cargo test --example manual_redis_asyncapi --features asyncapi
 //! ```
 
@@ -116,7 +116,8 @@ fn service(broker: RedisBroker) -> impl App<State = ()> {
 // --8<-- [end:operations]
 
 fn app() -> impl App<State = ()> {
-    let password = env::var("REDIS_PASSWORD").unwrap_or_default();
+    let password = env::var("REDIS_PASSWORD")
+        .expect("REDIS_PASSWORD holds the password of the ACL user `worker`");
     service(broker(&password))
 }
 // --8<-- [end:app]

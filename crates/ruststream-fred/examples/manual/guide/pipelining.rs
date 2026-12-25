@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! docker run -p 6379:6379 redis:8.4
-//! cargo run --example manual_guide_pipelining --features testing -- run
+//! cargo run --example manual_guide_pipelining --features testing,ruststream/logging -- run
 //! ```
 
 use std::process::ExitCode;

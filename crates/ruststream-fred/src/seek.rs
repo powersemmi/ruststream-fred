@@ -149,9 +149,13 @@ impl FromStr for EntryId {
 ///
 /// ```
 /// # mod demo {
+/// use std::convert::Infallible;
+/// use std::sync::Arc;
+///
 /// use ruststream_fred::EntryId;
 /// use ruststream_fred::stream::prelude::*;
 /// use serde::Deserialize;
+/// use tokio::sync::Mutex;
 ///
 /// #[derive(Deserialize)]
 /// struct Order {
@@ -170,30 +174,47 @@ impl FromStr for EntryId {
 ///     HandlerOutcome::ack()
 /// }
 ///
+/// /// The last resync marker the workers acted on. The checkpoint lies before the marker, so
+/// /// resuming there delivers the marker again.
+/// #[derive(Debug, Clone, Default, FromRef)]
+/// struct Resynced {
+///     last_resync: Arc<Mutex<Option<EntryId>>>,
+/// }
+///
 /// // On a resync marker the `workers` group resumes right after the named entry.
 /// #[subscriber(RedisStream::new("orders").group("workers"))]
-/// async fn work(order: &Order, Ctx(seeker): Ctx<keys::SeekHandle>) -> HandlerOutcome {
+/// async fn work(
+///     order: &Order,
+///     Ctx(entry): Ctx<keys::EntryId>,
+///     Ctx(seeker): Ctx<keys::SeekHandle>,
+///     State(last_resync): State<Arc<Mutex<Option<EntryId>>>>,
+/// ) -> HandlerOutcome {
 ///     let Some(checkpoint) = &order.resync_after else {
 ///         return HandlerOutcome::ack();
 ///     };
 ///     let Ok(after) = checkpoint.parse::<EntryId>() else {
 ///         return HandlerOutcome::drop();
 ///     };
+///     let mut last = last_resync.lock().await;
+///     if Some(entry) <= *last {
+///         return HandlerOutcome::ack();
+///     }
 ///     match seeker.seek(RedisGroupPosition::after(after)).await {
-///         Ok(()) => HandlerOutcome::ack(),
+///         Ok(()) => {
+///             *last = Some(entry);
+///             HandlerOutcome::ack()
+///         }
 ///         Err(_) => HandlerOutcome::retry(),
 ///     }
 /// }
 ///
 /// #[ruststream::app]
-/// fn app() -> impl App {
-///     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
-///         RedisBroker::standalone("redis://localhost:6379"),
-///         |b| {
-///             b.include(audit)
-///                 .include(work)
-///         },
-///     )
+/// fn app() -> impl App<State = Resynced> {
+///     RustStream::new(AppInfo::new("orders", "0.1.0"))
+///         .on_startup(async move |()| Ok::<_, Infallible>(Resynced::default()))
+///         .with_broker(RedisBroker::standalone("redis://localhost:6379"), |b| {
+///             b.include(audit).include(work)
+///         })
 /// }
 /// # }
 /// # fn main() {}
@@ -281,35 +302,57 @@ impl RedisGroupPosition {
 ///
 /// ```
 /// # mod demo {
+/// use std::convert::Infallible;
+/// use std::sync::Arc;
+///
+/// use ruststream_fred::EntryId;
 /// use ruststream_fred::stream::prelude::*;
 /// use serde::Deserialize;
+/// use tokio::sync::Mutex;
 ///
 /// #[derive(Deserialize)]
 /// struct Event {
 ///     kind: String,
 /// }
 ///
+/// /// The last `rebuild` event the projection acted on: the replay delivers it again.
+/// #[derive(Debug, Clone, Default, FromRef)]
+/// struct Rebuilt {
+///     last_rebuild: Arc<Mutex<Option<EntryId>>>,
+/// }
+///
 /// // A `rebuild` event makes the projection group read the whole retained stream again.
 /// #[subscriber(RedisStream::new("events").group("projection"))]
-/// async fn project(event: &Event, Ctx(seeker): Ctx<keys::SeekHandle>) -> HandlerOutcome {
+/// async fn project(
+///     event: &Event,
+///     Ctx(entry): Ctx<keys::EntryId>,
+///     Ctx(seeker): Ctx<keys::SeekHandle>,
+///     State(last_rebuild): State<Arc<Mutex<Option<EntryId>>>>,
+/// ) -> HandlerOutcome {
 ///     if event.kind != "rebuild" {
 ///         tracing::info!(event.kind, "projecting");
 ///         return HandlerOutcome::ack();
 ///     }
+///     let mut last = last_rebuild.lock().await;
+///     if Some(entry) <= *last {
+///         return HandlerOutcome::ack();
+///     }
 ///     match seeker.seek(RedisGroupPosition::beginning()).await {
-///         Ok(()) => HandlerOutcome::ack(),
+///         Ok(()) => {
+///             *last = Some(entry);
+///             HandlerOutcome::ack()
+///         }
 ///         Err(_) => HandlerOutcome::retry(),
 ///     }
 /// }
 ///
 /// #[ruststream::app]
-/// fn app() -> impl App {
-///     RustStream::new(AppInfo::new("projection", "0.1.0")).with_broker(
-///         RedisBroker::standalone("redis://localhost:6379"),
-///         |b| {
+/// fn app() -> impl App<State = Rebuilt> {
+///     RustStream::new(AppInfo::new("projection", "0.1.0"))
+///         .on_startup(async move |()| Ok::<_, Infallible>(Rebuilt::default()))
+///         .with_broker(RedisBroker::standalone("redis://localhost:6379"), |b| {
 ///             b.include(project)
-///         },
-///     )
+///         })
 /// }
 /// # }
 /// # fn main() {}

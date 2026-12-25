@@ -25,6 +25,7 @@ On a `claiming` subscription the set honours the delay as asked, instead of roun
 ## Example
 
 A bank payment the gateway timed out on waits in `bank-payments.delayed` for 30 seconds.
+The mount gives it five tries under a [cap](./dead-letter.md) and then moves it to `bank-payments.failed`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

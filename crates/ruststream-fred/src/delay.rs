@@ -58,7 +58,8 @@ const SWEEP_BATCH: i64 = 128;
 ///     paid: bool,
 /// }
 ///
-/// // An unpaid order waits a minute in the ZSET, where a restart does not lose it.
+/// // An unpaid order waits a minute in the ZSET, where a restart does not lose it. The mount
+/// // site ends the waiting after an hour.
 /// #[subscriber(
 ///     RedisStream::new("orders")
 ///         .group("workers")
@@ -81,6 +82,8 @@ const SWEEP_BATCH: i64 = 128;
 ///         RedisBroker::standalone("redis://localhost:6379"),
 ///         |b| {
 ///             b.include(handle)
+///                 .max_attempts(nonzero!(60u32))
+///                 .dead_letter("orders.dlq")
 ///         },
 ///     )
 /// }

@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! cargo test --example redis_lists --features testing
-//! cargo run --example redis_lists --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example redis_lists --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;

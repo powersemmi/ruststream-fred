@@ -4,7 +4,7 @@
 //! ```text
 //! cargo test --example manual_redis_broker_auth --features testing
 //! just brokers-up
-//! REDIS_AUTH_TEST_URL=redis://127.0.0.1:6385 cargo test --example manual_redis_broker_auth --features testing
+//! REDIS_AUTH_TEST_URL=redis://127.0.0.1:6385 cargo test --example manual_redis_broker_auth --features testing -- --test-threads=1
 //! ```
 
 // A test drives the app on its own task; the app's cold path carries no Send.
@@ -69,7 +69,8 @@ fn broker(url: &str, password: &str) -> RedisBroker {
 }
 
 fn app() -> impl App<State = ()> {
-    let password = env::var("REDIS_PASSWORD").unwrap_or_default();
+    let password = env::var("REDIS_PASSWORD")
+        .expect("REDIS_PASSWORD holds the password of the ACL user `worker`");
     service(broker("redis://localhost:6379", &password))
 }
 // --8<-- [end:broker]
@@ -86,7 +87,7 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_fred::stream::prelude::*;
 
-    use super::{Order, app, broker, live, service};
+    use super::{Order, broker, live, service};
 
     /// The body every mode runs.
     async fn takes_an_order(tb: TestApp<()>) -> Result<(), Box<dyn Error>> {
@@ -106,7 +107,8 @@ mod tests {
 
     #[tokio::test]
     async fn in_process() -> Result<(), Box<dyn Error>> {
-        takes_an_order(TestApp::start(app()).await?).await
+        let broker = broker("redis://localhost:6379", "workerpass");
+        takes_an_order(TestApp::start(service(broker)).await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
