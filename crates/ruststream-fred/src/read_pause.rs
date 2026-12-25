@@ -15,11 +15,11 @@ use crate::connection::Connection;
 use crate::error::RedisError;
 
 /// The wait after the first failed read.
-const FIRST_WAIT: Duration = Duration::from_millis(100);
+pub(crate) const FIRST_WAIT: Duration = Duration::from_millis(100);
 
 /// The longest wait between two reads, and so the longest a subscription takes to notice that
 /// they work again.
-const LONGEST_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
 /// What a subscription keeps between its reads. Nothing while they work.
 #[derive(Default)]

@@ -9,6 +9,7 @@ mod asyncapi;
 mod block_order;
 mod both_modes_fred;
 mod claiming;
+mod cluster_pubsub;
 mod cluster_redirects;
 mod cluster_transactions;
 mod conformance_fred;

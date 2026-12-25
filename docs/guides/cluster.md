@@ -125,7 +125,7 @@ Retry a failed publish from the handler, and make the handler safe to run twice 
 
 A publish to a moving slot can fail, and reads of that slot pause, up to 5 seconds at a time, until the move is over.
 An entry whose acknowledgement was refused comes back to a [`claiming`](../components/streams/claiming.md) or [`reclaim`](../components/streams/reclaim.md) subscription, or through a list [recovery set](../components/lists/recovery.md).
-A sharded Pub/Sub subscription does not come back once its channel's slot has moved, so restart the service after a resharding.
+A sharded Pub/Sub subscription follows its channel's slot: it misses what is published for up to about 5 seconds, and receives nothing twice.
 Other slots go on as before.
 
 The [cluster](../components/broker/cluster.md#while-slots-move) page lists what a service sees, and the log lines that go with it.

@@ -121,7 +121,7 @@ The two modes do not reach each other, so the subscription and the publish polic
 
 The broker reconnects after a dropped connection, a restart of Redis or a failover, and every Pub/Sub subscription subscribes again.
 The messages published while it was away are not delivered.
-A sharded subscription is not restored after a resharding moves its slot to another node.
+On a cluster a sharded subscription also follows its slot after a resharding or a failover, with a gap of up to about 5 seconds.
 
 ## When to use a stream instead
 

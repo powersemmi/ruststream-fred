@@ -50,6 +50,7 @@ use crate::in_process::{self, Subscription, Write};
 use crate::loopback::{Loopback, Tap};
 use crate::recovery::RecoveryConfig;
 use crate::redirect;
+use crate::resubscribe::{Events, Resubscribe, Resubscribing};
 #[cfg(all(feature = "testing", feature = "cbor"))]
 use ruststream::codec::CborCodec;
 #[cfg(all(feature = "testing", feature = "json"))]
@@ -64,7 +65,7 @@ use crate::{
     publisher::{RedisDefaultPublisher, RedisPublish, RedisPublisher},
     pubsub::{
         PubSubMode, PubSubWire, RedisPubSub, RedisPubSubPattern, RedisPubSubPublish,
-        RedisPubSubPublisher, RedisPubSubSubscriber, Resubscribe, Resubscribing,
+        RedisPubSubPublisher, RedisPubSubSubscriber,
     },
     route::{Recorded, Route, Routes},
     stream::{ReadMode, RedisStream},
@@ -331,8 +332,8 @@ impl RedisBroker {
     /// Retry a failed publish from the handler: while the cluster moves a slot, a publish to it
     /// can fail, and so can an acknowledgement, whose entry a `claiming` or `reclaim`
     /// subscription or a list recovery set delivers again. Reads of that slot pause and go on
-    /// after the move. A sharded Pub/Sub subscription needs a restart of the service once its
-    /// channel's slot has moved.
+    /// after the move. A Pub/Sub subscription the cluster took away is subscribed again, a sharded
+    /// one within about 5 seconds; what is published in between is lost.
     pub fn cluster(nodes: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self::with_topology(Topology::Cluster(
             nodes
@@ -1339,7 +1340,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         // receiver sees only what is sent after it exists. The connection is dedicated to this one
         // subscription, so opening the stream early can pick up nothing else.
         let rx = client.message_rx();
-        let reconnects = client.reconnect_rx();
+        let events = Events::of(&client);
         let channel = def.channel().to_owned();
         let sharded = def.delivery_mode() == PubSubMode::Sharded;
         let target = if sharded {
@@ -1373,7 +1374,8 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         );
         let pool = self.core.pool()?;
         recorded.keep();
-        let client = Resubscribing::new(client, reconnects, target, self.runtime());
+        let cluster = self.cluster_connection()?;
+        let client = Resubscribing::new(client, events, target, cluster, self.runtime());
         Ok(PubSubWire::new(
             def.channel().to_owned(),
             client,
@@ -1383,6 +1385,19 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
             tap,
             self.runtime().clone(),
         ))
+    }
+
+    /// The broker's connection when it is a cluster, whose Pub/Sub subscriptions a change of
+    /// nodes takes away. The in-process server has no nodes to change.
+    fn cluster_connection(&self) -> Result<Option<Arc<Connection>>, RedisError> {
+        #[cfg(feature = "testing")]
+        if self.core.loopback().server().is_some() {
+            return Ok(None);
+        }
+        if !self.core.clustered() {
+            return Ok(None);
+        }
+        self.core.connection().map(Some)
     }
 
     /// Registers a Pub/Sub subscription with the in-process server, whose messages then arrive
@@ -1465,7 +1480,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let client = self.new_client(def.buffer_size()).await?;
         // Opened before the subscribe, for the reason `subscribe_pubsub` gives.
         let rx = client.message_rx();
-        let reconnects = client.reconnect_rx();
+        let events = Events::of(&client);
         client
             .psubscribe(def.pattern().to_owned())
             .await
@@ -1474,7 +1489,8 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let (rx, tap) =
             self.pubsub_tap(rx, PubSubTarget::Pattern(def.pattern()), def.buffer_size());
         let target = Resubscribe::Pattern(def.pattern().to_owned());
-        let client = Resubscribing::new(client, reconnects, target, self.runtime());
+        let cluster = self.cluster_connection()?;
+        let client = Resubscribing::new(client, events, target, cluster, self.runtime());
         Ok(PubSubWire::new(
             def.pattern().to_owned(),
             client,

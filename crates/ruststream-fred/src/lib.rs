@@ -19,6 +19,7 @@ mod publisher;
 mod read_pause;
 mod recovery;
 mod redirect;
+mod resubscribe;
 mod route;
 mod seek;
 mod settings;
