@@ -1698,3 +1698,53 @@ async fn a_pattern_registration_without_a_destination_refuses_to_start() {
         "got {err}"
     );
 }
+
+/// A reclaim that still holds an earlier batch learns the counts of the next one: the entries in
+/// flight come first in the consumer's pending list and must not take the places of the new ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reclaim_counts_the_entries_behind_those_in_flight() {
+    let broker = connected().await;
+    let mut fresh = broker
+        .subscribe(RedisStream::new("held").group("workers").consumer("dead"))
+        .await
+        .expect("subscribe fresh");
+    let mut reclaim = broker
+        .subscribe(
+            RedisStream::reclaim("held", Duration::from_millis(200))
+                .group("workers")
+                .consumer("rescuer")
+                .block(Duration::from_millis(20)),
+        )
+        .await
+        .expect("subscribe reclaim");
+    let mut fresh = Box::pin(fresh.stream());
+
+    for body in [b"1", b"2", b"3", b"4"] {
+        broker
+            .publisher()
+            .publish(OutgoingMessage::new("held", body), None)
+            .await
+            .expect("publish");
+        // Taken by a worker that never settles it.
+        drop(next_message::<_, RedisMessage>(&mut fresh).await);
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let mut batches = lent(reclaim.batches(nonzero!(2)));
+    let first = tokio::time::timeout(WAIT, batches.next())
+        .await
+        .expect("batch within timeout")
+        .expect("stream has next")
+        .expect("batch ok");
+    let second = tokio::time::timeout(WAIT, batches.next())
+        .await
+        .expect("batch within timeout")
+        .expect("stream has next")
+        .expect("batch ok");
+    let counts: Vec<_> = first
+        .iter()
+        .chain(&second)
+        .map(IncomingMessage::redelivery_count)
+        .collect();
+    assert_eq!(counts, [Some(2); 4]);
+}
