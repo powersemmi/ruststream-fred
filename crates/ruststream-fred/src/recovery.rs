@@ -28,10 +28,10 @@ use fred::clients::Pool;
 use fred::error::Error;
 use fred::interfaces::{KeysInterface, ListInterface, SortedSetsInterface};
 use ruststream::AckError;
-use tracing::{error, warn};
 
 use crate::connection::pick;
 use crate::error::RedisError;
+use crate::lease;
 use crate::loopback::Loopback;
 use crate::redirect;
 
@@ -177,10 +177,10 @@ pub(crate) async fn forget(pool: &Pool, zset_key: &str, member: &[u8]) -> Result
 
 /// Moves entries idle longer than `min_idle` from the processing list back to the main list.
 ///
-/// For each due member whose value is still on the processing list, `ZREM` claims the member: the
-/// consumer whose `ZREM` removes it owns the recovery. It `LPUSH`es the value to main and only then
-/// `LREM`s it from the processing list, so the value is on one of the two lists whichever command
-/// fails. A member whose value is gone was settled, and is only dropped.
+/// Each due member is claimed for `min_idle` (see [`lease`]). The sweeper then `LPUSH`es its value
+/// to main, `LREM`s it from the processing list and only then removes the member, so the value is on
+/// one of the two lists and stays tracked whichever command is the last to run. A member whose value
+/// is no longer on the processing list was settled, and is only removed.
 pub(crate) async fn sweep_orphans(
     pool: &Pool,
     cfg: &RecoveryConfig,
@@ -202,31 +202,46 @@ pub(crate) async fn sweep_orphans(
     .map_err(RedisError::stream)?;
 
     for (member, score) in due {
-        let value = value_from_member(&member).map(<[u8]>::to_vec);
-        let held = match &value {
-            Some(value) => {
-                let client = pick(pool);
-                let at: Option<i64> =
-                    redirect::once(|| client.lpos(processing_key, value.clone(), None, None, None))
-                        .await
-                        .map_err(RedisError::stream)?;
-                at.is_some()
-            }
-            None => false,
-        };
-        let client = pick(pool);
-        let removed: i64 = redirect::once(|| client.zrem(cfg.zset_key.as_str(), member.to_vec()))
-            .await
-            .map_err(RedisError::stream)?;
-        let Some(value) = value.filter(|_| held && removed == 1) else {
+        let Some(value) = value_from_member(&member) else {
+            forget_member(pool, cfg, &member).await?;
             continue;
         };
-        if let Err(err) = requeue(pool, main_key, processing_key, value).await {
-            put_back(pool, cfg, processing_key, member, score).await;
+        // The member's score is when it was claimed, so the claim of a sweep reads as a claim of
+        // the value taken now: nothing takes it again for `min_idle`.
+        let until = lease::until(cfg.now_ms(), Duration::ZERO);
+        if !lease::claim(pool, &cfg.zset_key, &member, score, until)
+            .await
+            .map_err(RedisError::stream)?
+        {
+            continue;
+        }
+        let value = value.to_vec();
+        let client = pick(pool);
+        let held: Option<i64> =
+            redirect::once(|| client.lpos(processing_key, value.clone(), None, None, None))
+                .await
+                .map_err(RedisError::stream)?;
+        if held.is_some()
+            && let Err(err) = requeue(pool, main_key, processing_key, value).await
+        {
+            lease::release(pool, &cfg.zset_key, &member, score, until).await;
             return Err(RedisError::stream(err));
         }
+        forget_member(pool, cfg, &member).await?;
     }
     Ok(())
+}
+
+/// Removes a member a sweep is done with.
+async fn forget_member(
+    pool: &Pool,
+    cfg: &RecoveryConfig,
+    member: &Bytes,
+) -> Result<(), RedisError> {
+    let client = pick(pool);
+    redirect::once(|| client.zrem::<(), _, _>(cfg.zset_key.as_str(), member.clone()))
+        .await
+        .map_err(RedisError::stream)
 }
 
 /// Sends an orphaned `value` back to the main list, then takes it off the processing list.
@@ -244,49 +259,6 @@ async fn requeue(
     let client = pick(pool);
     let remove = || client.lrem::<(), _, _>(processing_key, 1, value.clone());
     redirect::again(remove().await, remove).await
-}
-
-/// Tracks a claimed `member` again after its value could not be moved, so a later sweep does it.
-async fn put_back(
-    pool: &Pool,
-    cfg: &RecoveryConfig,
-    processing_key: &str,
-    member: Bytes,
-    score: f64,
-) {
-    let client = pick(pool);
-    let add = || {
-        client.zadd::<(), _, _>(
-            cfg.zset_key.as_str(),
-            None,
-            None,
-            false,
-            false,
-            (score, member.clone()),
-        )
-    };
-    if let Err(error) = redirect::again(add().await, add).await {
-        error!(
-            queue = cfg.zset_key.as_str(),
-            processing = processing_key,
-            %error,
-            "an orphaned entry is left on the processing list and no sweep will recover it: its \
-             claim could not be tracked again"
-        );
-        return;
-    }
-    // The claim may have emptied the set, and a key created anew has no expiry.
-    if let Some(ttl) = cfg.ttl
-        && let Err(error) = client
-            .pexpire::<(), _>(cfg.zset_key.as_str(), ttl_millis(ttl), None)
-            .await
-    {
-        warn!(
-            queue = cfg.zset_key.as_str(),
-            %error,
-            "the recovery set has no expiry until the next claim is tracked"
-        );
-    }
 }
 
 #[cfg(test)]

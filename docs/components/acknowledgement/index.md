@@ -37,7 +37,7 @@ The choice of subscription is the service's.
 | Subscription | `retry` without a cap | `retry_after` | A cap counts | A crash during a delay |
 | --- | --- | --- | --- | --- |
 | Stream, `new` | a copy at once | a copy the process holds | the retry-count header of the copies | loses the copy |
-| Stream, `new` with [`delayed_retry`](./delayed-retry.md) | a copy at once | a copy in a sorted set | the retry-count header of the copies | keeps the copy, outside the sweep itself |
+| Stream, `new` with [`delayed_retry`](./delayed-retry.md) | a copy at once | a copy in a sorted set | the retry-count header of the copies | keeps the copy |
 | Stream, `claiming` | the entry, after `min_idle` | the entry, [held](./retry-after.md#a-held-entry) for the delay | Redis's delivery count | brings the entry back after `min_idle` |
 | Stream, `reclaim` | the entry, at once | the entry, [held](./retry-after.md#a-held-entry) for the delay | Redis's delivery count | brings the entry back after `min_idle` |
 | List, reliable | a copy back onto the queue | a copy the process holds | the retry-count header of the copies | loses the copy |

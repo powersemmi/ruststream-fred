@@ -779,7 +779,7 @@ impl State {
     fn zadd(&mut self, server: &Server, args: &mut Args<'_>, now: Instant) -> Result<Value, Error> {
         let key = args.bytes()?;
         let (mut only_new, mut only_old, mut changed) = (false, false, false);
-        let (mut greater, mut less) = (false, false);
+        let (mut greater, mut less, mut increment) = (false, false, false);
         loop {
             if args.word("NX") {
                 only_new = true;
@@ -792,9 +792,7 @@ impl State {
             } else if args.word("LT") {
                 less = true;
             } else if args.word("INCR") {
-                return Err(server_error(
-                    "ERR ZADD INCR is not available in process; use ZINCRBY",
-                ));
+                increment = true;
             } else {
                 break;
             }
@@ -813,12 +811,30 @@ impl State {
         if pairs.is_empty() {
             return Err(args.arity());
         }
+        if increment && pairs.len() > 1 {
+            return Err(server_error(
+                "ERR INCR option supports a single increment-element pair",
+            ));
+        }
         let zset = self.keys.zset_mut(&key, now, true)?.expect("created");
         let mut added = 0;
         let mut updated = 0;
         let mut written = Vec::new();
-        for (score, member) in pairs {
-            match zset.get(&member).copied() {
+        // With `INCR` the reply is the member's new score, or nil when an option left it alone.
+        let mut incremented = None;
+        for (mut score, member) in pairs {
+            let held = zset.get(&member).copied();
+            if increment {
+                score += held.unwrap_or(0.0);
+                if score.is_nan() {
+                    return Err(server_error("ERR resulting score is not a number (NaN)"));
+                }
+                let applies = held.map_or(!only_old, |held| {
+                    !only_new && (!greater || score > held) && (!less || score < held)
+                });
+                incremented = applies.then_some(score);
+            }
+            match held {
                 None if !only_old => {
                     zset.insert(member.clone(), score);
                     added += 1;
@@ -841,6 +857,11 @@ impl State {
         self.keys.drop_empty(&key);
         for (member, score) in written {
             self.arm_link(server, &key, &member, score);
+        }
+        if increment {
+            return Ok(
+                incremented.map_or(Value::Null, |score| bulk(Bytes::from(float_text(score))))
+            );
         }
         Ok(int(if changed { added + updated } else { added }))
     }

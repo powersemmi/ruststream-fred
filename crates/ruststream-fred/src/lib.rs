@@ -13,6 +13,7 @@ mod error;
 mod hold;
 #[cfg(feature = "testing")]
 mod in_process;
+mod lease;
 mod loopback;
 mod message;
 mod partition;
