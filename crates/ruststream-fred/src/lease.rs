@@ -11,6 +11,7 @@ use fred::clients::Pool;
 use fred::error::Error;
 use fred::interfaces::SortedSetsInterface;
 use fred::types::SetOptions;
+use fred::types::sorted_sets::Ordering;
 use tracing::debug;
 
 use crate::connection::pick;
@@ -32,8 +33,8 @@ pub(crate) fn until(now_ms: u64, lease: Duration) -> f64 {
 ///
 /// `ZADD XX INCR` answers the score after the step. It is `until` for the first sweeper alone:
 /// another one reads more, and so does a command the client sent again after a lost answer. They
-/// take their step back, so the steps of many instances do not add up, and a member that is gone
-/// stays gone.
+/// lower the score to their own `until`, so neither the steps of many instances nor the ones a
+/// lost connection repeated add up, and a member that is gone stays gone.
 pub(crate) async fn claim(
     pool: &Pool,
     key: &str,
@@ -49,7 +50,7 @@ pub(crate) async fn claim(
     #[allow(clippy::float_cmp, reason = "integers in f64, added exactly")]
     let ours = moved == until;
     if !ours {
-        advance(pool, key, member, -step).await?;
+        cap(pool, key, member, until).await?;
     }
     Ok(ours)
 }
@@ -62,6 +63,23 @@ pub(crate) async fn release(pool: &Pool, key: &str, member: &Bytes, score: f64, 
     if let Err(error) = advance(pool, key, member, score - until).await {
         debug!(queue = key, %error, "a claim stays until its lease ends");
     }
+}
+
+/// Lowers the score of `member` to `until`, when it is above. Unlike a step back, this undoes a
+/// step whose answer was lost too, and may run twice.
+async fn cap(pool: &Pool, key: &str, member: &Bytes, until: f64) -> Result<(), Error> {
+    let client = pick(pool);
+    redirect::once(|| {
+        client.zadd::<(), _, _>(
+            key,
+            Some(SetOptions::XX),
+            Some(Ordering::LessThan),
+            false,
+            false,
+            (until, member.clone()),
+        )
+    })
+    .await
 }
 
 /// Moves the score of `member` by `step` and answers the new one, or nothing when the member is
