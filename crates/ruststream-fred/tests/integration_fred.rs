@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fred::clients::Pool;
-use fred::interfaces::{ClientLike, KeysInterface, ListInterface, StreamsInterface};
+use fred::interfaces::{
+    ClientLike, KeysInterface, ListInterface, SortedSetsInterface, StreamsInterface,
+};
 use fred::types::InfoKind;
 use fred::types::Value;
 use fred::types::config::Config;
@@ -1607,6 +1609,38 @@ async fn list_recovery_ttl_arms_an_expiry_on_the_tracking_key() {
     broker.shutdown().await.expect("shutdown");
 }
 
+/// A claim the recovery set still tracks after its value left the processing list was settled: the
+/// sweep drops it and sends nothing again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_drops_a_claim_whose_value_is_gone() {
+    let Some(url) = env("REDIS_TEST_URL") else {
+        return;
+    };
+    let broker = standalone(url).await;
+    let key = unique_key("swept_settled");
+    let zset = format!("{key}.inflight");
+    let pool = broker.pool_handle().expect("live pool").clone();
+    // A claim made long ago: its salt and the value it claimed.
+    let _: i64 = pool
+        .zadd(&zset, None, None, false, false, (0.0, "000000000000done"))
+        .await
+        .expect("zadd");
+
+    let def = RedisList::new(&key)
+        .reliable()
+        .min_idle(Duration::from_millis(1))
+        .recovery_zset(&zset)
+        .block(SHORT_BLOCK);
+    let mut sub = broker.subscribe_list(def).await.expect("subscribe");
+    let mut stream = Box::pin(sub.stream());
+    none_within(&mut stream, "a settled claim").await;
+
+    let tracked: i64 = pool.zcard(&zset).await.expect("zcard");
+    assert_eq!(tracked, 0, "the stale claim is dropped");
+    drop(stream);
+    broker.shutdown().await.expect("shutdown");
+}
+
 /// The same rule for the delay queue: its ttl is the subscription's word, and without one the
 /// queue keeps whatever was scheduled into it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1924,5 +1958,116 @@ async fn a_reliable_list_on_a_cluster_needs_its_two_keys_on_one_slot() {
 
     drop(stream);
     drop(simple_stream);
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// A reclaim that still holds an earlier batch learns the counts of the next one: the entries in
+/// flight come first in the consumer's pending list and must not take the places of the new ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reclaim_counts_the_entries_behind_those_in_flight() {
+    let Some(url) = env("REDIS_TEST_URL") else {
+        return;
+    };
+    let broker = standalone(url).await;
+    let key = unique_key("held_count");
+    let mut fresh = broker
+        .subscribe(RedisStream::new(&key).group("workers").consumer("dead"))
+        .await
+        .expect("subscribe worker");
+    let mut reclaim = broker
+        .subscribe(
+            RedisStream::reclaim(&key, Duration::from_millis(200))
+                .group("workers")
+                .consumer("rec")
+                .block(Duration::from_millis(20)),
+        )
+        .await
+        .expect("subscribe recovery");
+    let mut fresh = Box::pin(fresh.stream());
+
+    for body in [b"1", b"2", b"3", b"4"] {
+        broker
+            .publisher()
+            .publish(OutgoingMessage::new(key.as_str(), body), None)
+            .await
+            .expect("publish");
+        // Taken by a worker that never settles it.
+        drop(next(&mut fresh).await.expect("worker delivery"));
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let mut batches = lent(reclaim.batches(NonZeroUsize::new(2).expect("two")));
+    let first = next(&mut batches).await.expect("reclaimed batch");
+    let second = next(&mut batches).await.expect("reclaimed batch");
+    let counts: Vec<_> = first
+        .iter()
+        .chain(&second)
+        .map(IncomingMessage::redelivery_count)
+        .collect();
+    assert_eq!(counts, [Some(2); 4]);
+
+    drop((fresh, batches));
+    broker.shutdown().await.expect("shutdown");
+}
+
+/// Entries the consumer holds between two it claims do not hide the count of the second, however
+/// many there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reclaim_counts_an_entry_past_a_page_of_those_in_flight() {
+    let Some(url) = env("REDIS_TEST_URL") else {
+        return;
+    };
+    let broker = standalone(url).await;
+    let key = unique_key("paged_count");
+    let mut reclaim = broker
+        .subscribe(
+            RedisStream::reclaim(&key, Duration::from_secs(60))
+                .group("workers")
+                .consumer("rec")
+                .block(Duration::from_millis(20)),
+        )
+        .await
+        .expect("subscribe recovery");
+    let pool = broker.pool_handle().expect("a live pool");
+    let mut ids: Vec<String> = Vec::new();
+    for _ in 0..300 {
+        ids.push(
+            pool.xadd(&key, false, None::<()>, "*", ("_payload", "x"))
+                .await
+                .expect("add"),
+        );
+    }
+    let _: Value = pool
+        .xreadgroup("workers", "rec", Some(300), None, false, &key, ">")
+        .await
+        .expect("take every entry");
+    // The first and the last have waited two minutes; the ones between them are in flight.
+    let ends = vec![ids[0].as_str(), ids[299].as_str()];
+    let _: Value = pool
+        .xclaim(
+            &key,
+            "workers",
+            "rec",
+            0,
+            ends,
+            Some(120_000),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect("age the ends");
+
+    // `XAUTOCLAIM` looks at ten entries per one it may claim, so this size reaches the last.
+    let mut batches = lent(reclaim.batches(NonZeroUsize::new(64).expect("sixty-four")));
+    let claimed = next(&mut batches).await.expect("reclaimed batch");
+    let counts: Vec<_> = claimed
+        .iter()
+        .map(IncomingMessage::redelivery_count)
+        .collect();
+    assert_eq!(counts, [Some(3); 2]);
+
+    drop(batches);
     broker.shutdown().await.expect("shutdown");
 }

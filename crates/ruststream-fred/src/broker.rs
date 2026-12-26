@@ -20,7 +20,9 @@ use fred::types::config::CredentialProvider;
     feature = "tls-native-tls"
 ))]
 use fred::types::config::TlsConfig;
-use fred::types::config::{Config, PerformanceConfig, ReconnectPolicy, ServerConfig};
+use fred::types::config::{
+    Config, ConnectionConfig, PerformanceConfig, ReconnectPolicy, ServerConfig,
+};
 use fred::types::{ClientState, ClusterHash, CustomCommand, Message, Value, Version};
 use fred::util::redis_keyslot;
 #[cfg(feature = "testing")]
@@ -30,9 +32,10 @@ use ruststream::{AddressedCopies, Broker, ConnectedBroker, DescribeServer, Serve
 use ruststream::{OutgoingMessage, RawMessage};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::Receiver;
+use tracing::warn;
 
 use crate::address::{Address, redacted};
-use crate::connection::{Closing, Connection, ReadConnection};
+use crate::connection::{Closing, Connection, ReadConnection, pick};
 use crate::delay::DelayConfig;
 #[cfg(all(
     feature = "testing",
@@ -46,6 +49,8 @@ use crate::envelope::{FastStream, NoOp};
 use crate::in_process::{self, Subscription, Write};
 use crate::loopback::{Loopback, Tap};
 use crate::recovery::RecoveryConfig;
+use crate::redirect;
+use crate::resubscribe::{Events, Resubscribe, Resubscribing};
 #[cfg(all(feature = "testing", feature = "cbor"))]
 use ruststream::codec::CborCodec;
 #[cfg(all(feature = "testing", feature = "json"))]
@@ -55,12 +60,13 @@ use ruststream::codec::MsgpackCodec;
 
 use crate::{
     error::RedisError,
+    hold::{Hold, Spec},
     list::{ListWire, RedisList, RedisListPublish, RedisListPublisher, RedisListSubscriber},
     pipeline::{Owner, Rounds},
     publisher::{RedisDefaultPublisher, RedisPublish, RedisPublisher},
     pubsub::{
         PubSubMode, PubSubWire, RedisPubSub, RedisPubSubPattern, RedisPubSubPublish,
-        RedisPubSubPublisher, RedisPubSubSubscriber, Resubscribe, Resubscribing,
+        RedisPubSubPublisher, RedisPubSubSubscriber,
     },
     route::{Recorded, Route, Routes},
     stream::{ReadMode, RedisStream},
@@ -323,6 +329,12 @@ impl RedisBroker {
     /// Creates a Redis Cluster broker from one or more `host:port` seed nodes.
     ///
     /// Only one reachable node is needed; `fred` discovers the rest of the cluster on connect.
+    ///
+    /// Retry a failed publish from the handler: while the cluster moves a slot, a publish to it
+    /// can fail, and so can an acknowledgement, whose entry a `claiming` or `reclaim`
+    /// subscription or a list recovery set delivers again. Reads of that slot pause and go on
+    /// after the move. A Pub/Sub subscription the cluster took away is subscribed again, a sharded
+    /// one within about 5 seconds; what is published in between is lost.
     pub fn cluster(nodes: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self::with_topology(Topology::Cluster(
             nodes
@@ -355,6 +367,11 @@ impl RedisBroker {
     /// for an address. A pool the service has already connected is adopted as it is. The config and the
     /// reconnection policy the pool was built from are reused for the dedicated connections
     /// subscriptions read on.
+    ///
+    /// Build a cluster pool with `ConnectionConfig { max_redirections: 0, .. }`. With any other
+    /// value a publish the server refused while a slot moves can be reported as stored, a reply
+    /// can reach the wrong caller and a connection can stop for good, and [`Broker::connect`]
+    /// logs a warning.
     ///
     /// # Examples
     ///
@@ -846,6 +863,20 @@ impl<Env: Envelope> RedisBroker<Env> {
     }
 }
 
+/// The connection settings of every client this crate builds: none of them follows a cluster
+/// redirect, so a command the server redirects fails to its caller.
+///
+/// `fred` answers an `ASK` by resending the command to the node that just refused it until the
+/// client stops, and meanwhile takes a reply in flight for the answer to its `ASKING`, so later
+/// replies reach the wrong callers. With no redirect allowed it never gets there. A `MOVED` still
+/// brings the client's slot map up to date before the command fails.
+fn connection_config() -> ConnectionConfig {
+    ConnectionConfig {
+        max_redirections: 0,
+        ..ConnectionConfig::default()
+    }
+}
+
 impl<Env: Envelope> Broker for RedisBroker<Env> {
     type Error = RedisError;
     type Connected = ConnectedRedisBroker<Env>;
@@ -876,6 +907,17 @@ impl<Env: Envelope> Broker for RedisBroker<Env> {
                     .await
                     .map_err(|err| RedisError::Connect(Box::new(err)))?;
             }
+            let follows_redirects = pool
+                .clients()
+                .iter()
+                .any(|client| client.connection_config().max_redirections != 0);
+            if clustered && follows_redirects {
+                warn!(
+                    "this cluster pool follows redirects: while a slot moves a refused publish can \
+                     be reported stored, replies can reach the wrong caller and a client can stop; \
+                     build the pool with `ConnectionConfig {{ max_redirections: 0, .. }}`"
+                );
+            }
             // The subscriptions' own connections reconnect the way the caller's pool does.
             (pool.clone(), pool.next().client_reconnect_policy())
         } else {
@@ -883,7 +925,7 @@ impl<Env: Envelope> Broker for RedisBroker<Env> {
             let pool = Pool::new(
                 config.clone(),
                 None,
-                None,
+                Some(connection_config()),
                 Some(reconnect.clone()),
                 self.pool_size,
             )
@@ -1191,6 +1233,15 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let connection = self.core.connection()?;
         let pool = connection.pool();
         let group = def.group_or_err()?.to_owned();
+        // Why at the start and not by type: the three constructors return one public type, so a
+        // compile-time refusal would take another type parameter and break it.
+        if def.verifies_owner() && matches!(def.mode(), ReadMode::Fresh) {
+            return Err(RedisError::InvalidOptions(format!(
+                "stream subscription on `{}` reads new entries only and holds none: verify_owner() \
+                 takes claiming() or reclaim()",
+                def.key()
+            )));
+        }
         let consumer = def.consumer_or_auto();
         if let ReadMode::Claiming { .. } = def.mode() {
             require_claim_support(self.core.server_version(pool).as_ref(), def.key())?;
@@ -1204,6 +1255,25 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         ensure_group(pool, def.key(), &group, def.start().as_id()).await?;
         let reader = self.read_connection().await?;
         let delay = def.delay_config().map(|cfg| cfg.on(self.core.loopback()));
+        let hold = self
+            .hold(
+                &connection,
+                def.key(),
+                def.mode(),
+                def.verifies_owner(),
+                (&group, &consumer),
+                &reader,
+            )
+            .await?;
+        // The queue is still swept: it may hold copies an earlier version left there.
+        if hold.is_some() && delay.is_some() {
+            warn!(
+                subscription = def.key(),
+                group,
+                "delayed_retry has no effect on a claiming or reclaiming subscription: a delayed \
+                 retry holds the entry. The step goes away in 0.9"
+            );
+        }
         let tap = self.stream_tap(&def, &group, &consumer, delay.as_ref());
         recorded.keep();
         Ok(RedisSubscriber::new(
@@ -1215,9 +1285,67 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
             def.block_or_default(),
             def.mode(),
             delay,
+            hold,
             tap,
             envelope,
         ))
+    }
+
+    /// The held entries of a subscription that claims. `None` on one that only reads new entries,
+    /// and where the user may not renew one: its retries then work without a hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RedisError::InvalidOptions`] when `verify_owner` is asked and the server
+    /// does not let this user do it.
+    async fn hold(
+        &self,
+        connection: &Arc<Connection>,
+        key: &str,
+        mode: ReadMode,
+        verify_owner: bool,
+        (group, consumer): (&str, &str),
+        reader: &ReadConnection,
+    ) -> Result<Option<Arc<Hold>>, RedisError> {
+        let (min_idle, blocks) = match mode {
+            ReadMode::Fresh => return Ok(None),
+            ReadMode::Reclaim { min_idle } => (min_idle, false),
+            ReadMode::Claiming { min_idle } => (min_idle, true),
+        };
+        // The in-process server wakes its blocked readers itself.
+        #[cfg(feature = "testing")]
+        let blocks = blocks && self.core.loopback().server().is_none();
+        let blocked = blocks.then(|| reader.client().clone());
+        let loaded = Hold::load(Spec {
+            connection: Arc::clone(connection),
+            key,
+            group,
+            consumer,
+            min_idle,
+            verify_owner,
+            blocked,
+            runtime: self.runtime().clone(),
+            loopback: self.core.loopback().clone(),
+        })
+        .await;
+        match loaded {
+            Ok(hold) => Ok(Some(hold)),
+            // Asked for by name, so there is no quieter way to fall back to.
+            Err(missing) if verify_owner => Err(RedisError::InvalidOptions(format!(
+                "stream subscription on `{key}` cannot verify_owner(): {missing}; without \
+                 verify_owner() XPENDING and XCLAIM are enough"
+            ))),
+            Err(missing) => {
+                warn!(
+                    subscription = key,
+                    group,
+                    %missing,
+                    cost = crate::hold::UNHELD,
+                    "a retry on this subscription holds nothing"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Registers a stream subscription with the in-process server, and records it for the
@@ -1299,7 +1427,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         // receiver sees only what is sent after it exists. The connection is dedicated to this one
         // subscription, so opening the stream early can pick up nothing else.
         let rx = client.message_rx();
-        let reconnects = client.reconnect_rx();
+        let events = Events::of(&client);
         let channel = def.channel().to_owned();
         let sharded = def.delivery_mode() == PubSubMode::Sharded;
         let target = if sharded {
@@ -1318,8 +1446,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
             // `SSUBSCRIBE` is answered by the server, so `fred` waits for it and there is nothing
             // left to confirm here.
             PubSubMode::Sharded => {
-                client
-                    .ssubscribe(channel)
+                redirect::once(|| client.ssubscribe(channel.clone()))
                     .await
                     .map_err(RedisError::subscribe)?;
             }
@@ -1334,7 +1461,8 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         );
         let pool = self.core.pool()?;
         recorded.keep();
-        let client = Resubscribing::new(client, reconnects, target, self.runtime());
+        let cluster = self.cluster_connection()?;
+        let client = Resubscribing::new(client, events, target, cluster, self.runtime());
         Ok(PubSubWire::new(
             def.channel().to_owned(),
             client,
@@ -1344,6 +1472,19 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
             tap,
             self.runtime().clone(),
         ))
+    }
+
+    /// The broker's connection when it is a cluster, whose Pub/Sub subscriptions a change of
+    /// nodes takes away. The in-process server has no nodes to change.
+    fn cluster_connection(&self) -> Result<Option<Arc<Connection>>, RedisError> {
+        #[cfg(feature = "testing")]
+        if self.core.loopback().server().is_some() {
+            return Ok(None);
+        }
+        if !self.core.clustered() {
+            return Ok(None);
+        }
+        self.core.connection().map(Some)
     }
 
     /// Registers a Pub/Sub subscription with the in-process server, whose messages then arrive
@@ -1426,7 +1567,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let client = self.new_client(def.buffer_size()).await?;
         // Opened before the subscribe, for the reason `subscribe_pubsub` gives.
         let rx = client.message_rx();
-        let reconnects = client.reconnect_rx();
+        let events = Events::of(&client);
         client
             .psubscribe(def.pattern().to_owned())
             .await
@@ -1435,7 +1576,8 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let (rx, tap) =
             self.pubsub_tap(rx, PubSubTarget::Pattern(def.pattern()), def.buffer_size());
         let target = Resubscribe::Pattern(def.pattern().to_owned());
-        let client = Resubscribing::new(client, reconnects, target, self.runtime());
+        let cluster = self.cluster_connection()?;
+        let client = Resubscribing::new(client, events, target, cluster, self.runtime());
         Ok(PubSubWire::new(
             def.pattern().to_owned(),
             client,
@@ -1636,7 +1778,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let client = Client::new(
             self.core.config.clone(),
             performance,
-            None,
+            Some(connection_config()),
             self.core.reconnect.clone(),
         );
         // `init` spawns the task that drives the connection on the runtime it is polled on; it is
@@ -1856,7 +1998,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
     }
 
     /// The in-process server, which is all the harness injects into and reads.
-    fn in_process(&self, what: &str) -> &Arc<in_process::Server> {
+    pub(crate) fn in_process(&self, what: &str) -> &Arc<in_process::Server> {
         self.core.loopback().server().unwrap_or_else(|| {
             panic!(
                 "TestableBroker::{what} reached a broker connected with `connect`; the harness \
@@ -1983,8 +2125,9 @@ pub(crate) async fn ensure_group(
     group: &str,
     start_id: &str,
 ) -> Result<(), RedisError> {
+    let client = pick(pool);
     let result: Result<String, fred::error::Error> =
-        pool.xgroup_create(key, group, start_id, true).await;
+        redirect::once(|| client.xgroup_create(key, group, start_id, true)).await;
     match result {
         Ok(_) => Ok(()),
         // BUSYGROUP: the group already exists, which is the steady-state case.

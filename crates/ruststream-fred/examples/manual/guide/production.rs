@@ -3,8 +3,9 @@
 //! hand.
 //!
 //! ```text
-//! REDIS_URL=redis://redis.internal:6379 REDIS_USERNAME=orders-svc REDIS_PASSWORD=... \
-//!     cargo run --example manual_guide_production --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis-auth
+//! REDIS_URL=redis://127.0.0.1:6385 REDIS_USERNAME=worker REDIS_PASSWORD=workerpass \
+//!     cargo run --example manual_guide_production --features testing,ruststream/logging -- run
 //! ```
 
 // A test drives the app on its own task; the app's cold path carries no Send.
@@ -12,9 +13,9 @@
 // The sentinel broker is the alternative a deployment picks; its test uses it.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::env;
 use std::future::{Future, ready};
 use std::process::ExitCode;
+use std::{env, io};
 
 use ruststream::runtime::cli::run_main;
 use ruststream::schemars::JsonSchema;
@@ -30,13 +31,16 @@ struct Deployment {
 }
 
 impl Deployment {
-    fn from_env() -> Self {
-        let read = |name: &str| env::var(name).unwrap_or_default();
-        Self {
-            url: read("REDIS_URL"),
-            username: read("REDIS_USERNAME"),
-            password: read("REDIS_PASSWORD"),
-        }
+    /// An unset variable is an error that names it, never an empty setting.
+    fn from_env() -> io::Result<Self> {
+        let read = |name: &str| {
+            env::var(name).map_err(|_| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))
+        };
+        Ok(Self {
+            url: read("REDIS_URL")?,
+            username: read("REDIS_USERNAME")?,
+            password: read("REDIS_PASSWORD")?,
+        })
     }
 }
 
@@ -97,7 +101,9 @@ fn service(broker: RedisBroker) -> impl App<State = ()> {
 }
 
 fn app() -> impl App<State = ()> {
-    service(broker(Deployment::from_env()))
+    let deployment = Deployment::from_env()
+        .expect("REDIS_URL, REDIS_USERNAME and REDIS_PASSWORD describe the server");
+    service(broker(deployment))
 }
 
 fn main() -> ExitCode {

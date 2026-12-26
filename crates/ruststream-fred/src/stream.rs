@@ -185,12 +185,13 @@ impl ReadMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequeueMode {
     /// Append a copy to the stream and ack the original. The retry is immediate, and the copy is
-    /// a new entry whose delivery count starts over.
+    /// a new entry whose delivery count starts over. A reclaiming subscription that holds its
+    /// retries takes this path only where the hold is refused.
     Republish,
     /// Leave the entry in the pending entries list. The subscription's own next read claims it
     /// back once it has been idle `min_idle`, with the server's delivery count one higher, which
-    /// is how a claiming subscription retries without duplicating the entry - and what makes a
-    /// delayed retry native there, at that granularity.
+    /// is how a claiming subscription retries without duplicating the entry. A delayed retry holds
+    /// the entry until it is due.
     LeavePending { min_idle: Duration },
 }
 
@@ -246,6 +247,8 @@ pub struct RedisStream<Env = Inherited> {
     block: Option<Duration>,
     start: StreamStart,
     mode: ReadMode,
+    /// Whether a held entry is renewed by the script.
+    verify_owner: bool,
     delayed_retry: Option<DelayedRetry>,
     /// Where the mount site sends a spent delivery, taken from its retry declaration when the
     /// subscription opens, so the broker writes that name as the stream it is.
@@ -306,6 +309,7 @@ impl RedisStream {
             block: None,
             start: StreamStart::New,
             mode: ReadMode::Fresh,
+            verify_owner: false,
             delayed_retry: None,
             dead_letter: None,
             envelope: Inherited,
@@ -318,6 +322,13 @@ impl RedisStream {
     ///
     /// `min_idle` has no default and must exceed the longest legitimate handler runtime: set it too
     /// low and a healthy consumer's in-flight message gets reclaimed and processed twice.
+    ///
+    /// A retry appends nothing: the entry stays pending with the server's delivery count.
+    /// `retry()` brings it back to this subscription at once, and `retry_after(delay)` once the
+    /// delay has passed. A crash or a shutdown during the delay brings it back after `min_idle`.
+    /// Holding takes `XPENDING` and `XCLAIM`; a user who may not run them holds nothing: a retry is
+    /// then a copy whose count starts over, and the start logs a warning.
+    /// [`verify_owner`](Self::verify_owner) changes how the entry is renewed.
     ///
     /// # Examples
     ///
@@ -368,6 +379,7 @@ impl RedisStream {
             block: None,
             start: StreamStart::New,
             mode: ReadMode::Reclaim { min_idle },
+            verify_owner: false,
             delayed_retry: None,
             dead_letter: None,
             envelope: Inherited,
@@ -388,9 +400,12 @@ impl RedisStream {
     /// This is Redis's own redelivery, so this mode is the one that settles a retry natively.
     /// `retry()` leaves the entry in the pending entries list rather than appending a copy, so the
     /// next read brings it back under its own id with the count one higher, no sooner than
-    /// `min_idle` from now. `retry_after(delay)` takes the same path and the entry comes back
-    /// after `min_idle`, so a delay shorter than that rounds up to it; name a
-    /// [`delayed_retry`](Self::delayed_retry) queue to have the delay honoured exactly instead.
+    /// `min_idle` from now. `retry_after(delay)` keeps the entry pending too and renews its idle
+    /// time until the delay has passed, shorter or longer than `min_idle`. A crash or a shutdown
+    /// during the delay brings the entry back after `min_idle`, as one more delivery. Holding
+    /// takes `XPENDING` and `XCLAIM`; a user who may not run them holds nothing: the delay then
+    /// rounds up to `min_idle`, and the start logs a warning.
+    /// [`verify_owner`](Self::verify_owner) changes how the entry is renewed.
     /// The delivery reports its count to the runtime, which is what a `max_attempts` declaration
     /// at the mount site caps.
     ///
@@ -450,6 +465,7 @@ impl RedisStream {
             block: None,
             start: StreamStart::New,
             mode: ReadMode::Claiming { min_idle },
+            verify_owner: false,
             delayed_retry: None,
             dead_letter: None,
             envelope: Inherited,
@@ -517,6 +533,7 @@ impl<Env> RedisStream<Env> {
             block: self.block,
             start: self.start,
             mode: self.mode,
+            verify_owner: self.verify_owner,
             delayed_retry: self.delayed_retry,
             dead_letter: self.dead_letter,
             envelope,
@@ -552,6 +569,75 @@ impl<Env> RedisStream<Env> {
         self
     }
 
+    /// A waiting entry is extended only while it is still this subscription's, checked and
+    /// extended in one step on the server.
+    ///
+    /// That step is a script: the user needs `EVAL`, `EVALSHA`, `SCRIPT LOAD`, `XPENDING` and
+    /// `XCLAIM`, and a missing right fails the start. Before Redis 7.0 a missing `EVALSHA`,
+    /// `XPENDING` or `XCLAIM` shows at the first retry instead, as a warning, and retries go on
+    /// without a hold. Without this setting `XPENDING` and `XCLAIM` are enough, and the check and
+    /// the extension are two commands.
+    ///
+    /// Take it on a [`claiming`](Self::claiming) or [`reclaim`](Self::reclaim) subscription where
+    /// a command can be held up on its way for longer than `min_idle`, or where the group is moved
+    /// back while entries wait. An extension that comes too late still loses the entry: another
+    /// instance claims it once it has been idle `min_idle` and handles the message before the
+    /// delay is up, and this instance logs a warning that the entry is no longer its consumer's.
+    /// On a [`new`](Self::new) subscription, which holds nothing, the start is refused.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # mod demo {
+    /// use std::time::Duration;
+    ///
+    /// use ruststream_fred::stream::prelude::*;
+    /// use serde::Deserialize;
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Order {
+    ///     id: u64,
+    ///     in_stock: bool,
+    /// }
+    ///
+    /// // An order out of stock waits five minutes, pending all along, and only this worker's
+    /// // own entry is extended.
+    /// #[subscriber(
+    ///     RedisStream::claiming("orders", Duration::from_secs(30))
+    ///         .group("workers")
+    ///         .verify_owner()
+    /// )]
+    /// async fn handle(order: &Order) -> HandlerOutcome {
+    ///     if !order.in_stock {
+    ///         return HandlerOutcome::retry_after(Duration::from_secs(300));
+    ///     }
+    ///     tracing::info!(order.id, "order");
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// #[ruststream::app]
+    /// fn app() -> impl App {
+    ///     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
+    ///         RedisBroker::standalone("redis://localhost:6379"),
+    ///         |b| {
+    ///             b.include(handle)
+    ///                 .max_attempts(nonzero!(5u32))
+    ///                 .dead_letter("orders.dlq")
+    ///         },
+    ///     )
+    /// }
+    /// # }
+    /// # fn main() {}
+    /// ```
+    pub const fn verify_owner(mut self) -> Self {
+        self.verify_owner = true;
+        self
+    }
+
+    pub(crate) const fn verifies_owner(&self) -> bool {
+        self.verify_owner
+    }
+
     /// Where a newly created group starts reading. Ignored if the group already exists. Only
     /// meaningful for the modes that read the tail, [`new`](Self::new) and
     /// [`claiming`](Self::claiming).
@@ -562,10 +648,14 @@ impl<Env> RedisStream<Env> {
 
     /// Opts this subscription into durable, crash-safe delayed retry backed by a ZSET delay queue.
     ///
+    /// For a [`new`](Self::new) subscription. A [`claiming`](Self::claiming) or
+    /// [`reclaim`](Self::reclaim) one holds the entry pending instead: the step has no effect there,
+    /// the start logs a warning, and the step goes away in 0.9.
+    ///
     /// Off by default: without it, `retry_after(delay)` / `nack_after(delay)` degrade to the
     /// runtime's broker-agnostic deferred re-publish, which the mount site binds with `out_retry`
     /// and which is at-most-once over the delay window. With it, a delayed delivery is `ZADD`ed to
-    /// the named ZSET and replayed from there once due, so the retry survives a process crash. See
+    /// the named ZSET and replayed from there once due, so a parked retry survives a process crash. See
     /// [`DelayedRetry`] for the key and TTL requirements.
     ///
     /// The sweeper that replays due entries runs inside this subscription's read loop, so its
@@ -690,8 +780,8 @@ where
 /// The stream key, in every read mode: an `XADD` there is read by the consumer group this
 /// subscription belongs to.
 ///
-/// Under [`reclaim`](RedisStream::reclaim) the copy is read by the group's tail reader rather
-/// than by this subscription, which only ever takes entries already pending on another consumer.
+/// A [`reclaim`](RedisStream::reclaim) subscription makes a copy only where it cannot hold the
+/// entry. That copy is read by the group's tail reader rather than by this subscription, which only ever takes entries already pending on another consumer.
 /// That is the topology the mode is written for - a `reclaim` subscriber runs beside a
 /// [`new`](RedisStream::new) one on the same group - so the copy reaches the handler either way.
 impl<BrokerEnv, Env> RedeliveryAddressed<ConnectedRedisBroker<BrokerEnv>> for RedisStream<Env>

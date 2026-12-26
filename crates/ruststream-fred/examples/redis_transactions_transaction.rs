@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example redis_transactions_transaction --features testing
-//! cargo run --example redis_transactions_transaction -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example redis_transactions_transaction --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_fred::stream::prelude::*;
@@ -51,6 +52,8 @@ async fn ship(
             item: item.clone(),
         };
         if txn.message(&shipment).publish().await.is_err() {
+            // The abort drops the buffered shipments on purpose; the order comes back whole.
+            let _ = txn.abort().await;
             return HandlerOutcome::retry();
         }
     }

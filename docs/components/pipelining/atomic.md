@@ -18,7 +18,8 @@ A handler's side effects and its acknowledgement are then one unit: a reader nev
 `.atomic()` without `.pipeline()` does not compile, and the error says to write `.pipeline().atomic()`.
 
 The transaction is Redis's, with Redis's limits.
-A command that fails inside `EXEC`, a `WRONGTYPE` for example, leaves the other commands of the block executed: Redis does not roll back.
+A command that fails inside `EXEC`, a `WRONGTYPE` for example, leaves the other commands of the block executed, the settle among them: Redis does not roll back.
+While a [cluster moves the slot](../broker/cluster.md#while-slots-move), Redis refuses the whole block: nothing of it runs, and the entry stays pending.
 On a [cluster](../broker/cluster.md), a transaction runs only when every key in it hashes to one slot, the slot of the subscription's key.
 A hash tag gives the handler's keys that slot: `{orders}:invoices` beside a stream `{orders}`.
 A command for another slot makes Redis refuse the whole `EXEC`, so a segment never runs in part.

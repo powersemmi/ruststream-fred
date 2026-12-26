@@ -18,6 +18,7 @@ import TabItem from '@theme/TabItem';
 ```
 
 部署环境通过环境变量提供地址和凭据，所以源码中没有任何密钥。
+任何一个变量未设置时，服务在启动阶段就会失败，错误信息会指出该变量的名称。
 [`credentials`](../components/broker/authentication.md) 设置一个 ACL 用户及其密码，它适用于每种拓扑。
 集群和 Sentinel 组的种子列表不带密码，所以这是为它们认证的唯一方式。
 在单机服务器上，它优先于写在 URL 中的用户和密码。
@@ -95,8 +96,7 @@ Broker 维护一个[连接池](../components/broker/pool.md)，用于发布、�
   如果服务器丢失了消费者组，例如重启时没有保留数据，订阅会重新创建组，并从流的开头读取。
 - Pub/Sub 订阅重新订阅。
   断开期间发布的消息会丢失，因为 Pub/Sub 从不保存消息。
-- 重新分片把集群上分片 Pub/Sub 订阅的频道槽移到另一个节点之后，这个订阅不会恢复。
-  服务器结束该订阅却不断开连接，所以不会触发任何重连；重新分片之后要重启服务。
+  在集群上，即使连接没有断开，[节点发生变化时](../components/broker/cluster.md#pubsub-when-nodes-change)订阅也会重新订阅。
 
 如果需要别的重连策略，或者构建器无法设置的其他任何设置，就自己构建一个 `fred` 的 `Pool`，再用 [`from_pool`](../components/broker/from-pool.md) 包装它。
 这样，订阅自己的连接也按该池的策略重连。

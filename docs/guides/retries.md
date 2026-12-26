@@ -37,25 +37,27 @@ The processor refuses a refund in three ways, and each needs a different outcome
 </TabItem>
 </Tabs>
 
-`retry` on a stream appends a copy of the entry to the stream and acknowledges the original.
-On the other structures it does what the structure allows:
+`retry` on a `new` stream subscription appends a copy of the entry to the stream and acknowledges the original.
+Elsewhere it does what the subscription allows:
 
 | Subscription | `retry` without a cap |
 |---|---|
-| [`RedisStream::new`](../components/streams/index.md), [`reclaim`](../components/streams/reclaim.md) | a copy appended to the stream |
+| [`RedisStream::new`](../components/streams/index.md) | a copy appended to the stream |
 | [`RedisStream::claiming`](../components/streams/claiming.md) | the entry stays pending and comes back after `min_idle` |
+| [`RedisStream::reclaim`](../components/streams/reclaim.md) | the entry stays pending and comes back at once |
 | [`RedisList::reliable`](../components/lists/reliable.md) | the entry moves back to the list |
 | [`RedisList::new`](../components/lists/index.md), [`RedisPubSub`](../components/pubsub/index.md) | nothing: the message is gone |
 
-Under a declared cap, `retry` becomes a copy on every subscription but a claiming one, so the count travels with the message; a claiming entry carries Redis's own count.
+Under a declared cap, `retry` becomes a copy on every subscription but a claiming or reclaiming one, so the count travels with the message; those two read Redis's own count.
 
 ## Three ways to keep a delay
 
-`retry_after` settles the delivery and asks for it again after the delay.
+`retry_after` asks for the delivery again after the delay.
 A subscription keeps that delay in one of three ways.
 
 The framework's own way needs nothing on the descriptor.
-The runtime holds a copy and publishes it back to the stream key once the delay is up.
+The runtime settles the delivery, holds a copy and publishes it back to the stream key once the delay is up.
+This is the way of a `new` subscription, a list and Pub/Sub.
 The copy carries the retry-count header, [`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER), raised by one.
 It lives in the process, so a service that stops before the delay ends loses it.
 
@@ -67,7 +69,7 @@ A sweep runs once per read, so a delay ends within one [`block`](../components/s
 The scores are wall-clock milliseconds, so the clocks of the service's hosts need to agree.
 A `ttl` expires an abandoned set and has to be longer than the longest delay, or entries are lost before they are due.
 
-A [claiming](../components/streams/claiming.md) subscription is the third way, and it needs no set.
+A [claiming](../components/streams/claiming.md) or [reclaim](../components/streams/reclaim.md) subscription is the third way, and it needs no set and no copy.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">
@@ -84,11 +86,11 @@ A [claiming](../components/streams/claiming.md) subscription is the third way, a
 </TabItem>
 </Tabs>
 
-A retry leaves the entry in the group's pending list, and the subscription's own next read takes it back once it has been idle `min_idle`.
+A retry leaves the entry in the group's pending list, and the subscription's own read takes it back.
 Nothing is copied, and the entry keeps its id.
-The only wait this offers is `min_idle`, so a shorter delay rounds up to it and a longer one is cut down to it.
-`process_priority_refund` sets `min_idle` to the backoff for that reason.
-A claiming subscription that names a `DurableZset` keeps each delay as asked instead.
+`retry_after` brings it back once its delay has passed, shorter or longer than `min_idle`, and the service [holds it](../components/acknowledgement/retry-after.md#a-held-entry) until then.
+`retry` brings it back once it has been idle `min_idle`; on a reclaim subscription, at once.
+The delay lives as long as the service: after a crash or a restart the entry comes back after `min_idle`.
 
 ## The cap and the dead-letter stream
 
@@ -114,12 +116,12 @@ A cap without a destination rejects the delivery at the cap, and a destination w
 A dropped refund settles and goes nowhere; `refunds.dlq` holds only the refunds that ran out of attempts.
 
 The cap reads one count, and where it comes from depends on the subscription.
-A claiming subscription reads the [delivery count](../components/acknowledgement/counts.md) Redis keeps for the entry.
+A claiming or reclaiming subscription reads the [delivery count](../components/acknowledgement/counts.md) Redis keeps for the entry.
 That count includes the deliveries of a worker that stopped, so a refund that crashed a worker counts against the cap too.
 Every other subscription reads the retry-count header on the copies the runtime publishes, and the delay set raises it on every round as well.
 
 A [seek](../components/positions/seek.md) that replays entries delivers them again, as new deliveries.
-Redis counts a replayed entry's deliveries from one again, so a claiming subscription caps it from the replay on; the retry-count header does not move.
+Redis counts a replayed entry's deliveries from one again, so a claiming or reclaiming subscription caps it from the replay on; the retry-count header does not move.
 
 ## Reading the dead letters
 

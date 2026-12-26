@@ -18,7 +18,8 @@ use ruststream::{
 use tracing::warn;
 
 use crate::broker::{ConnectedRedisBroker, RedisCore};
-use crate::envelope::{Envelope, EnvelopeChoice, Inherited, RustStream};
+use crate::connection::pick;
+use crate::envelope::{Envelope, EnvelopeChoice, Framing, Inherited, RustStream};
 use crate::error::RedisError;
 use crate::list::push;
 use crate::partition::{RedisPublishOptions, resolved_headers};
@@ -45,7 +46,7 @@ async fn flush_block(core: &RedisCore, buffered: Vec<Buffered>) -> Result<(), Re
         return Ok(());
     }
     let pool = core.pool()?;
-    let txn = pool.next().multi();
+    let txn = pick(&pool).multi();
     for (key, fields) in buffered {
         // Queued client-side by `fred`; the whole block travels on one connection at `exec`.
         let _: () = txn
@@ -489,31 +490,39 @@ impl<Env: Envelope> Publisher for RedisDefaultPublisher<Env> {
                 Err(error) => return Err(PublishMessageError::with_message(error, msg)),
             },
         };
-        let (key, payload, headers) = msg.into_parts();
+        let (key, mut payload, headers) = msg.into_parts();
         let headers = resolved_headers(headers, options);
         let own = &self.envelope;
         let sealed = match self.core.routes().route(key) {
             Route::Stream { framing } => framing
-                .seal_entry(own, key, Vec::from(payload), &headers)
+                .seal_entry(own, key, Vec::from(std::mem::take(&mut payload)), &headers)
                 .map(Sealed::Entry),
-            Route::List { framing } => framing.seal(own, key, &payload, &headers).map(Sealed::List),
+            Route::List { framing } => framing
+                .seal(own, key, &payload, &headers)
+                .map(|body| Sealed::List(framing, body)),
             Route::Channel { mode, framing } => framing
                 .seal(own, key, &payload, &headers)
-                .map(|body| Sealed::Channel(mode, body)),
+                .map(|body| Sealed::Channel(mode, framing, body)),
         }?;
         let sent = match via {
             Via::Round(round) => match sealed {
                 Sealed::Entry(fields) => round.xadd(key, fields).await,
-                Sealed::List(body) => round.lpush(key, body, None).await,
-                Sealed::Channel(mode, body) => {
+                Sealed::List(_, body) => round.lpush(key, body, None).await,
+                Sealed::Channel(mode, _, body) => {
                     round.publish(key, body, mode == PubSubMode::Sharded).await
                 }
             }
             .map_err(RedisError::publish),
             Via::Direct(pool) => match sealed {
                 Sealed::Entry(fields) => append(&pool, key, fields).await,
-                Sealed::List(body) => push(&pool, None, key, body).await,
-                Sealed::Channel(mode, body) => send(&pool, mode, key, body).await,
+                Sealed::List(framing, body) => {
+                    let reseal = || framing.seal(own, key, &payload, &headers);
+                    push(&pool, None, key, body, reseal).await
+                }
+                Sealed::Channel(mode, framing, body) => {
+                    let reseal = || framing.seal(own, key, &payload, &headers);
+                    send(&pool, mode, key, body, reseal).await
+                }
             },
         };
         Ok(sent?)
@@ -527,11 +536,12 @@ enum Via {
 }
 
 /// A message the default publisher wrote in the envelope of the name's route, ready for the
-/// command of its family.
+/// command of its family. A body that may be sent twice keeps the framing to seal it again: the
+/// table may no longer hold the route by then, as when the subscription failed to open.
 enum Sealed {
     Entry(Vec<(String, Vec<u8>)>),
-    List(Vec<u8>),
-    Channel(PubSubMode, Vec<u8>),
+    List(Framing, Vec<u8>),
+    Channel(PubSubMode, Framing, Vec<u8>),
 }
 
 /// Whether the call site asked this message to join the round of the delivery being handled.

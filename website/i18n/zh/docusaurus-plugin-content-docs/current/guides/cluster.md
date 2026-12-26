@@ -118,6 +118,20 @@ import TabItem from '@theme/TabItem';
 频道的发布者使用与订阅相同的方式。
 [模式订阅](../components/pubsub/pattern.md)只支持经典 Pub/Sub。
 
+## 槽迁移期间 {/* #while-slots-move */}
+
+重新分片会在服务运行时把槽从一个主节点迁到另一个主节点。
+发布失败时，在处理器中重试；处理器还要保证同一条目处理两次也是安全的。
+
+向迁移中的槽发布可能失败，从该槽的读取会暂停（每次最长 5 秒），直到迁移完成。
+确认被拒绝的条目，会由 [`claiming`](../components/streams/claiming.md) 或 [`reclaim`](../components/streams/reclaim.md) 订阅再次收到，列表则由[恢复集合](../components/lists/recovery.md)送回。
+[为延迟而持有](../components/acknowledgement/retry-after.md#a-held-entry)的条目可能提前返回：只要它空闲达到 `min_idle`。
+分片 Pub/Sub 订阅会跟随其频道的槽：最多约 5 秒内发布的消息会丢失，任何消息都不会收到两次。
+其他槽照常工作。
+
+服务会看到什么、日志里出现哪些行，见[集群](../components/broker/cluster.md#while-slots-move)页面。
+自己构建的连接池需要设置 [`max_redirections: 0`](../components/broker/from-pool.md#on-a-cluster)。
+
 ## 测试集群服务 {/* #testing-a-cluster-service */}
 
 测试用 `TestApp::start` 启动生产环境的应用，使用集群 Broker。

@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example manual_redis_context_fred_pool --features testing
-//! cargo run --example manual_redis_context_fred_pool -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example manual_redis_context_fred_pool --features testing,ruststream/logging -- run
 //! ```
 
 use std::process::ExitCode;

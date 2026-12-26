@@ -137,12 +137,19 @@ impl Envelope for MetaLine {
         headers: &HeaderMap,
         value: &mut Vec<u8>,
     ) -> Result<(), SealError> {
+        // The layout is text: what is not UTF-8 is refused, since replacing bytes would publish a
+        // message the producer never sent.
+        let text = |bytes: &[u8]| {
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|err| SealError::Encode(Box::new(err)))
+        };
         let line = Line {
             meta: headers
                 .iter()
-                .map(|(name, text)| (name.to_owned(), String::from_utf8_lossy(text).into_owned()))
-                .collect(),
-            body: String::from_utf8_lossy(payload).into_owned(),
+                .map(|(name, value)| Ok((name.to_owned(), text(value)?)))
+                .collect::<Result<_, SealError>>()?,
+            body: text(payload)?,
         };
         serde_json::to_writer(value, &line).map_err(|err| SealError::Encode(Box::new(err)))
     }
@@ -247,5 +254,12 @@ mod tests {
             .settled(HandlerOutcome::ack());
         tb.shutdown().await?;
         Ok(())
+    }
+
+    /// The legacy layout is text, so a payload that is not UTF-8 is refused and never changed.
+    #[test]
+    fn a_payload_that_is_not_text_is_refused() {
+        let sealed = MetaLine.seal(&[0xff], &HeaderMap::new(), &mut Vec::new());
+        assert!(matches!(sealed, Err(SealError::Encode(_))), "{sealed:?}");
     }
 }

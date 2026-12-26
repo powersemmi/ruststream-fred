@@ -1,13 +1,14 @@
 import type {Box, Lane, Link} from './flow';
 import {lines, word, type Words} from './words';
 
-// The columns: the runtime's copy, the delay queue in Redis, and the claiming read.
+// The columns: the runtime's copy, the delay queue in Redis, and the modes that claim.
 const COLUMNS = {copy: 62, zset: 180, claiming: 298} as const;
 const W = 112;
 
 /*
  * The three ways a stream subscription serves retry_after: the runtime holds a copy in the
- * process, a sorted set holds it in Redis, or a claiming read leaves the entry pending.
+ * process, a sorted set holds it in Redis, or a claiming or reclaiming subscription holds the entry
+ * pending.
  */
 export function delay(words: Words): {boxes: Box[]; links: Link[]; lanes: Lane[]} {
   const step = (

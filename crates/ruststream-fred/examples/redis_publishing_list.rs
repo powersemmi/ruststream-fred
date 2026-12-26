@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example redis_publishing_list --features testing
-//! cargo run --example redis_publishing_list -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example redis_publishing_list --features testing,ruststream/logging -- run
 //! ```
 
 use std::time::Duration;

@@ -47,6 +47,7 @@ It needs Redis 8.4 or later; on an older server the service does not start, and 
 
 A `retry` on this subscription does not append a copy.
 The entry stays pending under its own id, and the next read claims it once it has been idle `min_idle`.
+A `retry_after` [holds it](../components/acknowledgement/retry-after.md#a-held-entry) for its own delay instead.
 `post_payment` uses that for an account that is being migrated: the payment waits in the pending list and comes back every 30 seconds.
 
 A claimed entry carries [`DELIVERY_COUNT_HEADER`](../components/acknowledgement/counts.md): the number of deliveries before this one, zero for a new entry.
@@ -135,6 +136,7 @@ An older server has no claiming read, so recovery is a second subscription on th
 [`RedisStream::new`](../components/streams/index.md) reads new entries.
 [`RedisStream::reclaim`](../components/streams/reclaim.md) reads only entries pending for at least `min_idle`, with `XAUTOCLAIM`, so it takes over what a stopped worker held.
 A reclaimed delivery counts itself in `DELIVERY_COUNT_HEADER`, so the first recovery reports at least 1.
+A retry there keeps the entry pending too: `retry` brings it back to the recovery subscription at once, `retry_after` after its delay.
 
 On a `new` subscription, `retry` appends a copy of the entry to the stream and acknowledges the original.
 The copy comes back at once, behind the entries added meanwhile.

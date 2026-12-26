@@ -4,16 +4,17 @@
 //!
 //! ```text
 //! cargo test --example manual_guide_testing --features testing
-//! REDIS_TEST_URL=redis://127.0.0.1:6379 cargo test --example manual_guide_testing --features testing
+//! REDIS_TEST_URL=redis://127.0.0.1:6379 cargo test --example manual_guide_testing --features testing -- --test-threads=1
 //! ```
 
 // A test drives the app on its own task; the app's cold path carries no Send.
 #![allow(clippy::future_not_send)]
 
+use std::collections::HashMap;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use fred::interfaces::KeysInterface;
+use fred::interfaces::HashesInterface;
 use ruststream::runtime::cli::run_main;
 use ruststream::schemars::JsonSchema;
 use ruststream_fred::prelude::*;
@@ -23,8 +24,8 @@ use serde::{Deserialize, Serialize};
 #[path = "../../../tests/live/mod.rs"]
 mod live;
 
-/// How much one account may spend in a day.
-const DAILY_LIMIT_CENTS: i64 = 100_000;
+/// How much one account may spend.
+const LIMIT_CENTS: i64 = 100_000;
 
 /// How long a payment over the limit waits before it is tried again.
 const HOLD: Duration = Duration::from_secs(60);
@@ -61,17 +62,19 @@ struct Receipt {
 #[schemars(crate = "ruststream::schemars")]
 struct Refund {
     account: String,
-    amount_cents: i64,
+    payment_id: u64,
 }
 
 named!(Payment, "card-payments");
 named!(Receipt, "card-receipts");
 named!(Refund, "card-refunds");
 
+/// The hash of what an account spent, one field per payment.
 fn spent_key(account: &str) -> String {
     format!("spent:{account}")
 }
 
+/// A held payment waits in `card-payments.delayed`, where a crash does not lose it.
 struct Charge;
 
 impl Handle<Payment, Receipt, (), PoolContext> for Charge {
@@ -86,17 +89,25 @@ impl Handle<Payment, Receipt, (), PoolContext> for Charge {
         }
         let pool = ctx.context(keys::FredPool);
         let key = spent_key(&payment.account);
-        let spent: i64 = pool
-            .incr_by(&key, payment.amount_cents)
+        let field = payment.id.to_string();
+        // One field per payment: a redelivered payment writes its field again and counts once.
+        // The wait keeps a failing server from spending every try at once.
+        let _: i64 = pool
+            .hset(&key, (field.as_str(), payment.amount_cents))
             .await
-            .map_err(|_| HandlerOutcome::retry())?;
-        if spent > DAILY_LIMIT_CENTS {
+            .map_err(|_| HandlerOutcome::retry_after(HOLD))?;
+        let amounts: HashMap<String, i64> = pool
+            .hgetall(&key)
+            .await
+            .map_err(|_| HandlerOutcome::retry_after(HOLD))?;
+        let spent: i64 = amounts.values().sum();
+        if spent > LIMIT_CENTS {
             // Give the room back: the payment is not charged yet.
             let _: i64 = pool
-                .decr_by(&key, payment.amount_cents)
+                .hdel(&key, field)
                 .await
-                .map_err(|_| HandlerOutcome::retry())?;
-            tracing::warn!(payment.id, spent, "daily limit reached, payment held");
+                .map_err(|_| HandlerOutcome::retry_after(HOLD))?;
+            tracing::warn!(payment.id, spent, "limit reached, payment held");
             return Err(HandlerOutcome::retry_after(HOLD));
         }
         Ok(Receipt {
@@ -105,6 +116,8 @@ impl Handle<Payment, Receipt, (), PoolContext> for Charge {
     }
 }
 
+/// A refused refund goes straight back to Redis: a list has no durable delay, so a wait would hold
+/// the only copy in memory.
 struct GiveBack;
 
 impl Handle<Refund, (), (), PoolContext> for GiveBack {
@@ -117,7 +130,7 @@ impl Handle<Refund, (), (), PoolContext> for GiveBack {
         let key = spent_key(&refund.account);
         match ctx
             .context(keys::FredPool)
-            .decr_by::<i64, _>(&key, refund.amount_cents)
+            .hdel::<i64, _, _>(&key, refund.payment_id.to_string())
             .await
         {
             Ok(_) => Ok(()),
@@ -132,13 +145,23 @@ fn service(url: &str) -> impl App<State = ()> {
         RedisBroker::standalone(url),
         |b| {
             b.include(
-                subscriber(RedisStream::new("card-payments").group("billing"), Charge)
-                    .reply()
-                    .build(),
+                subscriber(
+                    RedisStream::new("card-payments")
+                        .group("billing")
+                        .delayed_retry(DelayedRetry::DurableZset {
+                            key: "card-payments.delayed".to_owned(),
+                            ttl: None,
+                        }),
+                    Charge,
+                )
+                .reply()
+                .build(),
             )
             .max_attempts(nonzero!(3u32))
             .dead_letter("card-payments.review")
             .include(subscriber(RedisList::new("card-refunds").reliable(), GiveBack).build())
+            .max_attempts(nonzero!(3u32))
+            .dead_letter("card-refunds.review")
         },
     )
 }
@@ -156,9 +179,14 @@ mod tests {
     use std::error::Error;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use fred::interfaces::{KeysInterface, SortedSetsInterface};
+    use ruststream::ConnectedBroker;
     use ruststream::runtime::RETRY_COUNT_HEADER;
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_fred::prelude::*;
+
+    use ruststream::schemars::JsonSchema;
+    use serde::Serialize;
 
     use super::{HOLD, Payment, Receipt, Refund, app, live, service};
 
@@ -244,7 +272,7 @@ mod tests {
         redis
             .message(&Refund {
                 account: "acct-3".to_owned(),
-                amount_cents: 50_000,
+                payment_id: 3,
             })
             .publish()
             .await?;
@@ -288,6 +316,52 @@ mod tests {
     }
     // --8<-- [end:review]
 
+    /// A stream delivers at least once: the second delivery of a payment spends nothing more.
+    #[tokio::test]
+    async fn a_redelivered_payment_counts_once() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let redis = tb.broker::<RedisBroker>();
+        let same = payment(6, "acct-6", 60_000);
+
+        redis.message(&same).publish().await?;
+        redis.message(&same).publish().await?;
+
+        assert_eq!(
+            redis.subscriber("card-payments").outcomes(),
+            [Outcome::Ack, Outcome::Ack],
+        );
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    /// Writing it turns the account's key into a stream, so no payment field can be removed.
+    #[derive(Serialize, JsonSchema)]
+    #[schemars(crate = "ruststream::schemars")]
+    struct Occupy {}
+
+    named!(Occupy, "spent:acct-7");
+
+    #[tokio::test]
+    async fn a_refund_refused_three_times_goes_to_review() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let redis = tb.broker::<RedisBroker>();
+        redis.message(&Occupy {}).publish().await?;
+        redis
+            .message(&Refund {
+                account: "acct-7".to_owned(),
+                payment_id: 7,
+            })
+            .publish()
+            .await?;
+
+        redis.subscriber("card-refunds").assert_called(3);
+        redis
+            .published::<Refund>("card-refunds.review")
+            .assert_called_once();
+        tb.shutdown().await?;
+        Ok(())
+    }
+
     // --8<-- [start:live]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn against_a_server() -> Result<(), Box<dyn Error>> {
@@ -301,4 +375,30 @@ mod tests {
             .await
     }
     // --8<-- [end:live]
+
+    /// The wait is kept on the server, so a service that dies during it loses no payment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_payment_waits_on_the_server() -> Result<(), Box<dyn Error>> {
+        let Some(url) = live::url("REDIS_TEST_URL") else {
+            return Ok(());
+        };
+        let observer = RedisBroker::standalone(url.as_str()).connect().await?;
+        let pool = observer.pool_handle()?;
+        // What an earlier run left would be delivered to this one, or counted by it.
+        let names = vec!["card-payments", "card-payments.delayed", "spent:acct-8"];
+        let _: i64 = pool.del(names.clone()).await?;
+
+        let tb = TestApp::start_live(service(&url)).await?;
+        tb.broker::<RedisBroker>()
+            .message(&payment(8, "acct-8", 150_000))
+            .publish()
+            .await?;
+        tb.shutdown().await?;
+
+        let parked: i64 = pool.zcard("card-payments.delayed").await?;
+        assert_eq!(parked, 1);
+        let _: i64 = pool.del(names).await?;
+        observer.shutdown().await?;
+        Ok(())
+    }
 }

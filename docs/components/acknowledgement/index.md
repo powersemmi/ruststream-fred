@@ -15,18 +15,33 @@ The runtime settles the delivery with that outcome, and each form turns it into 
 
 | Form | ack | retry | drop |
 | --- | --- | --- | --- |
-| Stream | `XACK` | `XADD` of a copy, then `XACK` | `XACK` |
+| Stream, `new` | `XACK` | `XADD` of a copy, then `XACK` | `XACK` |
 | Stream, `claiming` | `XACK` | the entry stays pending and comes back after `min_idle` | `XACK` |
+| Stream, `reclaim` | `XACK` | the entry stays pending and comes back at once | `XACK` |
 | List, reliable | `LREM` off the processing list | `LPUSH` back onto the queue, then `LREM` | `LREM` |
 | List, simple | nothing | nothing | nothing |
 | Channel or pattern | nothing | nothing | nothing |
 
-On a stream a retry appends a copy and then acknowledges the original, so a crash between the two leaves a duplicate rather than a loss.
+On a `new` stream subscription a retry appends a copy and then acknowledges the original, so a crash between the two leaves a duplicate rather than a loss.
 The copy is a new entry with a new id.
-A `claiming` subscription retries through the pending entries list instead: nothing is appended, and the entry keeps its id and its [delivery count](./counts.md).
+A `claiming` or `reclaim` subscription keeps the entry in the pending entries list instead: nothing is appended, and the entry keeps its id and its [delivery count](./counts.md).
 A simple list and Pub/Sub keep nothing to settle: the entry left Redis when it was popped, and a message is gone once it is pushed.
 An ack, a drop or a retry there reports [`AckError::Unsupported`](api:ruststream::AckError::Unsupported), and the runtime logs an `ack / nack failed` warning for each delivery.
 A retry there delivers nothing again, unless it is a [`retry_after`](./retry-after.md) or a [cap](./dead-letter.md) is declared: both travel as a copy the runtime publishes.
+
+## Retries by subscription
+
+Each subscription keeps a retried message somewhere, and that decides what a cap counts and what a crash costs.
+The choice of subscription is the service's.
+
+| Subscription | `retry` without a cap | `retry_after` | A cap counts | A crash during a delay |
+| --- | --- | --- | --- | --- |
+| Stream, `new` | a copy at once | a copy the process holds | the retry-count header of the copies | loses the copy |
+| Stream, `new` with [`delayed_retry`](./delayed-retry.md) | a copy at once | a copy in a sorted set | the retry-count header of the copies | keeps the copy |
+| Stream, `claiming` | the entry, after `min_idle` | the entry, [held](./retry-after.md#a-held-entry) for the delay | Redis's delivery count | brings the entry back after `min_idle` |
+| Stream, `reclaim` | the entry, at once | the entry, [held](./retry-after.md#a-held-entry) for the delay | Redis's delivery count | brings the entry back after `min_idle` |
+| List, reliable | a copy back onto the queue | a copy the process holds | the retry-count header of the copies | loses the copy |
+| List, simple, and Pub/Sub | nothing | a copy the process holds | the retry-count header of the copies | loses the copy |
 
 ## Example
 

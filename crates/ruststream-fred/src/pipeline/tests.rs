@@ -18,8 +18,8 @@ use ruststream::conformance::harness::InProcessBroker;
 use ruststream::conformance::{capabilities, harness};
 use ruststream::testing::InProcess;
 use ruststream::{
-    Broker, BuildContext, ConnectedBroker, OutgoingMessage, Publisher, Settle, Subscriber,
-    SubscriptionSource, nonzero,
+    Broker, BuildContext, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle,
+    Subscriber, SubscriptionSource, nonzero,
 };
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
@@ -27,6 +27,8 @@ use tokio::time::{Instant, timeout};
 
 use super::{Atomic, Pipelined, Plain};
 use crate::context::PipelineContext;
+use crate::live_cluster::moving;
+use crate::redirect;
 use crate::{
     ConnectedRedisBroker, RedisBroker, RedisError, RedisList, RedisListPublish, RedisPubSub,
     RedisPubSubPattern, RedisPubSubPublish, RedisStream,
@@ -50,12 +52,21 @@ type PendingSummary = (
 
 /// The live server's URL, or `None` to skip; under [`REQUIRE_LIVE`] a missing URL fails.
 fn redis_url() -> Option<String> {
-    match std::env::var("REDIS_TEST_URL") {
+    live_url("REDIS_TEST_URL")
+}
+
+/// [`redis_url`] for a node of the stand's cluster.
+fn cluster_url() -> Option<String> {
+    live_url("REDIS_CLUSTER_TEST_URL")
+}
+
+fn live_url(name: &str) -> Option<String> {
+    match std::env::var(name) {
         Ok(value) if !value.is_empty() => Some(value),
         _ => {
             assert!(
                 !std::env::var(REQUIRE_LIVE).is_ok_and(|value| !value.is_empty()),
-                "{REQUIRE_LIVE} is set, so this suite must run, but REDIS_TEST_URL is unset or empty",
+                "{REQUIRE_LIVE} is set, so this suite must run, but {name} is unset or empty",
             );
             None
         }
@@ -520,4 +531,96 @@ async fn an_atomic_segment_redis_refuses_runs_nothing() {
         .await
         .expect("del");
     watcher.shutdown().await.expect("shutdown watcher");
+}
+
+/// A publish joined to a delivery's round, its key on a slot that is moving: what the service is
+/// told, what ran, and whether the input comes back.
+async fn a_round_meets_a_moving_slot<S, M>(tag: &'static str, source: S, comes_back: bool)
+where
+    S: SubscriptionSource<ConnectedRedisBroker> + Send + 'static,
+    S::Subscriber: Subscriber<Message = M, Error = RedisError> + Send,
+    M: IncomingMessage + Settle + Send,
+    PipelineContext: BuildContext<M>,
+{
+    let Some(url) = cluster_url() else {
+        return;
+    };
+    let (input, output) = (format!("{tag}in"), format!("{tag}out"));
+    moving(&url.clone(), tag, |slot| async move {
+        let broker = Broker::connect(RedisBroker::cluster([url]))
+            .await
+            .expect("connect");
+        let pool = broker.pool_handle().expect("pool");
+        for key in [&input, &output] {
+            let _: i64 = pool.del(key.as_str()).await.expect("del");
+        }
+        let mut subscription = source.subscribe(&broker).await.expect("subscribe");
+        let mut deliveries = Box::pin(subscription.stream());
+        stream_publisher(&broker)
+            .publish(OutgoingMessage::new(input.as_str(), b"{}"), None)
+            .await
+            .expect("publish");
+        let delivery = next(&mut deliveries).await;
+        let pipeline = PipelineContext::build(&delivery).pipeline().clone();
+        // The input exists, so the old owner still serves it; the output does not, so it is
+        // answered with `ASK`.
+        slot.mark(slot.source, slot.target).await;
+        let publisher = list_publisher(&broker);
+        pipeline
+            .bind(&&publisher)
+            .publish(OutgoingMessage::new(output.as_str(), b"{}"), None)
+            .await
+            .expect("queued");
+        delivery.ack().await.expect("the acknowledgement is taken");
+
+        let told = timeout(WAIT, deliveries.next())
+            .await
+            .expect("the stream answers")
+            .expect("the stream goes on");
+        assert!(
+            matches!(told, Err(RedisError::Flush(_))),
+            "the refused publish reaches the subscription"
+        );
+        assert_pending(&broker, &input, u64::from(comes_back), "the input's XACK").await;
+
+        slot.finish(slot.source, slot.target).await;
+        // One client both times: the first answer brings its slot map up to the move.
+        let client = pool.next();
+        let written: i64 = redirect::once(|| client.llen(output.as_str()))
+            .await
+            .expect("llen");
+        assert_eq!(
+            written, 0,
+            "nothing of the refused publish ran, then or later"
+        );
+        drop(deliveries);
+        drop(subscription);
+        broker.shutdown().await.expect("shutdown");
+    })
+    .await;
+}
+
+/// The plain round sends the `XACK` whatever became of the publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_round_acknowledges_the_input_of_a_redirected_publish() {
+    let tag = "{redirects-round-plain}";
+    // A publish joins a round by the task that handles the delivery, so the case runs in one.
+    tokio::spawn(a_round_meets_a_moving_slot(
+        tag,
+        workers(&format!("{tag}in")),
+        false,
+    ))
+    .await
+    .expect("the case");
+}
+
+/// The atomic round runs nothing, and the input stays pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_atomic_round_keeps_the_input_of_a_redirected_publish() {
+    let tag = "{redirects-round-atomic}";
+    let source: Pipelined<RedisStream, Atomic> =
+        Pipelined::wrap(RedisStream::new(format!("{tag}in")).group("workers"));
+    tokio::spawn(a_round_meets_a_moving_slot(tag, source, true))
+        .await
+        .expect("the case");
 }

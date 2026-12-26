@@ -13,9 +13,12 @@ import TabItem from '@theme/TabItem';
 被测服务负责银行卡扣款。
 付款到达流 `card-payments`，处理器在 `card-receipts` 上以一张收据作为回复。
 没有金额的付款被丢弃。
-每个账户每天最多花费 1,000.00：处理器通过 Broker 的[连接池](../components/context/fred-pool.md)把金额加到键 `spent:<account>` 上，超出限额的付款用 [`retry_after`](../components/acknowledgement/retry-after.md) 暂缓一分钟。
+每个账户的限额为 1,000.00：处理器通过 Broker 的[连接池](../components/context/fred-pool.md)，把每笔付款记为哈希 `spent:<account>` 中的一个字段；使总额超出限额的付款用 [`retry_after`](../components/acknowledgement/retry-after.md) 暂缓一分钟。
+暂缓的付款在 [`DelayedRetry`](../components/acknowledgement/delayed-retry.md) 的有序集合 `card-payments.delayed` 中等待，因此服务崩溃也不会丢失它。
+同一笔付款投递两次只会写入同一个字段，因此只计一次。
 经过三次投递后，付款进入[死信](../components/acknowledgement/dead-letter.md)流 `card-payments.review`。
-退款到达可靠列表 `card-refunds`，并把金额退回。
+退款到达可靠列表 `card-refunds`，它指明一笔付款并删除对应的字段。
+被服务器拒绝三次的退款会进入 `card-refunds.review`。
 应用由 `service(url)` 构建，所以测试可以选择服务器，而 `main` 使用生产环境的服务器。
 处理器通过 `fred` 的命令 trait 调用连接池，所以服务把 `fred` 列入依赖。
 
@@ -89,9 +92,9 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
 </TabItem>
 </Tabs>
 
-处理器的 `INCRBY` 和 `DECRBY` 在进程内 Redis 上执行，本 crate 的每条命令都是如此。
+处理器的 `HSET`、`HGETALL` 和 `HDEL` 命令在进程内 Redis 上执行，本 crate 的每条命令都是如此。
 第二笔付款让账户超出限额，所以它被暂缓。
-退款是一个列表条目，它的处理器把额度退回。
+退款是一个列表条目，它的处理器删除第一笔付款的字段。
 
 测试在暂停的时钟上启动，[`advance`](api:ruststream::testing::TestApp::advance) 让时钟前进。
 一分钟的 `HOLD` 不花费任何时间。
@@ -115,8 +118,8 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
 </TabItem>
 </Tabs>
 
-超出每日限额的付款在每次投递时都被暂缓。
-每次暂缓都把一份副本发布回流，重试次数加一，`published` 读回写入某个名字的每条内容，这些副本也包括在内。
+超出限额的付款在每次投递时都被暂缓。
+每次暂缓后，付款都以副本形式回到流中，重试次数加一，`published` 读回写入某个名字的每条内容，这些副本也包括在内。
 第三次投递是挂载点允许的最后一次，所以这笔付款按到达时的样子进入 `card-payments.review`。
 
 ## 进程内 Redis 模拟了什么 {/* #what-the-in-process-redis-models */}
@@ -129,7 +132,7 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
 - 消费者组及其游标、待处理条目和投递次数，`XAUTOCLAIM`、`XREADGROUP .. CLAIM` 和 [seek](../components/positions/seek.md)；
 - 列表，包括可靠列表的处理中列表和它的恢复集合；
 - Pub/Sub 频道、模式和分片频道，它们不为不在场的订阅者保存任何东西；
-- 有序集合、键的过期和 `MULTI` / `EXEC`；
+- 哈希、有序集合、键的过期和 `MULTI` / `EXEC`；
 - 在集群拓扑下，拒绝跨越哈希槽的命令或事务。
 
 处理器自己的命令，无论经由连接池还是[管道](../components/pipelining/index.md)轮次，也在它上面执行。

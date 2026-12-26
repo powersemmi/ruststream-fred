@@ -20,6 +20,6 @@ it('keeps the delayed copy in Redis until a read sweeps it back', () => {
   expect(kind('zset')).toBe('broker');
 });
 
-it('leaves a claiming entry in the pending list until min_idle passes', () => {
+it('holds a claimed entry in the pending list until the delay passes', () => {
   expect(targets(links, 'pending')).toEqual(['claimed']);
 });

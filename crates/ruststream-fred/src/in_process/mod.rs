@@ -11,12 +11,12 @@
 //! stream would deliver it on.
 //!
 //! The model keeps Redis's semantics for what the crate relies on: key types and `WRONGTYPE`,
-//! consumer groups with a cursor, a pending entries list and delivery counts, `XAUTOCLAIM` and
-//! `XREADGROUP ... CLAIM` at an idle threshold, lists popped by one consumer, sorted sets, key
-//! expiry, `PUBLISH` to every subscription of the channel and every `PSUBSCRIBE` glob that
-//! matches it, `MULTI` / `EXEC`, and on a cluster topology the refusal of a command or a
-//! transaction that spans hash slots. It runs no scripts: `EVAL`, `EVALSHA` and `FCALL` are
-//! refused, and so is a command it does not know.
+//! consumer groups with a cursor, a pending entries list and delivery counts, `XAUTOCLAIM`,
+//! `XCLAIM` and `XREADGROUP ... CLAIM` at an idle threshold, lists popped by one consumer,
+//! sorted sets, key expiry, `PUBLISH` to every subscription of the channel and every
+//! `PSUBSCRIBE` glob that matches it, `MULTI` / `EXEC`, and on a cluster topology the refusal of a
+//! command or a transaction that spans hash slots. The one script it runs is the renewal script
+//! this crate sends; any other script or function is refused, and so is a command it does not know.
 //!
 //! Time is the test's clock: entry ids, idle times and the scores the delay queue and the list
 //! recovery write are read off it, so a paused clock holds them and
@@ -27,6 +27,7 @@ mod connection;
 mod glob;
 mod keyspace;
 mod lists;
+mod scripts;
 mod streams;
 
 pub(crate) use glob::matches as glob_matches;
@@ -34,7 +35,7 @@ pub(crate) use glob::matches as glob_matches;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -109,6 +110,8 @@ pub(crate) struct Server {
     epoch_ms: u64,
     started: Instant,
     closed: AtomicBool,
+    /// How many renewals of held entries are between their two round trips.
+    holding: AtomicUsize,
     /// The address a Pub/Sub message reports it came from.
     address: ServerAddress,
     next_reader: AtomicU64,
@@ -116,6 +119,9 @@ pub(crate) struct Server {
     /// it, as the broker runs its own tasks.
     runtime: Handle,
     this: Weak<Self>,
+    /// The commands a test has the server refuse, by name, and how many times each.
+    #[cfg(test)]
+    refusals: Mutex<Vec<(&'static str, usize)>>,
 }
 
 /// The keyspace and what the model tracks beside it.
@@ -128,10 +134,10 @@ pub(crate) struct State {
     stream_owed: HashMap<(Bytes, Bytes), BTreeSet<Id>>,
     /// Per stream and group, the pending entries a claiming reader may take now.
     claim_due: HashMap<(Bytes, Bytes), BTreeSet<Id>>,
+    /// Whether the renewal script is in the script cache.
+    renewal_loaded: bool,
     /// Per list, how many of its elements are counted in flight.
     list_owed: HashMap<Bytes, usize>,
-    /// Per stream, the delayed entries a sweep took off their queue and is about to add back.
-    readd_holds: HashMap<Bytes, usize>,
     /// The delay queues and recovery sets a subscription sweeps, by key.
     links: HashMap<Bytes, Link>,
     /// Every write to a name, for the harness's `published`.
@@ -174,10 +180,13 @@ pub(crate) async fn connect(
         epoch_ms: system_ms(),
         started: Instant::now(),
         closed: AtomicBool::new(false),
+        holding: AtomicUsize::new(0),
         address,
         next_reader: AtomicU64::new(0),
         runtime: Handle::current(),
         this: this.clone(),
+        #[cfg(test)]
+        refusals: Mutex::default(),
     });
     // `fred` refuses an empty pool before anything is built; asking it keeps that answer.
     Pool::new(config.clone(), None, None, None, pool_size)
@@ -275,6 +284,10 @@ impl Server {
         if self.closed.load(Ordering::Acquire) {
             return Err(args::server_error("ERR the connection is closed"));
         }
+        #[cfg(test)]
+        if self.refuses(&command.cmd) {
+            return Err(args::server_error("ERR refused by the test"));
+        }
         let result = {
             let mut state = self.lock();
             state.run(self, command)
@@ -294,6 +307,44 @@ impl Server {
         };
         self.changed.notify_waiters();
         result
+    }
+
+    /// Has the next `times` commands named `command` refused.
+    #[cfg(test)]
+    pub(crate) fn refuse(&self, command: &'static str, times: usize) {
+        self.refusals
+            .lock()
+            .expect("refusals poisoned")
+            .push((command, times));
+    }
+
+    #[cfg(test)]
+    fn refuses(&self, command: &str) -> bool {
+        self.refusals
+            .lock()
+            .expect("refusals poisoned")
+            .iter_mut()
+            .find(|(name, left)| *left > 0 && name.eq_ignore_ascii_case(command))
+            .map(|(_, left)| *left -= 1)
+            .is_some()
+    }
+
+    /// How many of the refusals asked for `command` are still to come.
+    #[cfg(test)]
+    pub(crate) fn refusals_left(&self, command: &str) -> usize {
+        self.refusals
+            .lock()
+            .expect("refusals poisoned")
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(command))
+            .map(|(_, left)| left)
+            .sum()
+    }
+
+    /// Takes back every refusal.
+    #[cfg(test)]
+    pub(crate) fn accept_all(&self) {
+        self.refusals.lock().expect("refusals poisoned").clear();
     }
 
     /// Marks the server closed: every later command is refused, and a waiting read returns.
@@ -407,6 +458,13 @@ impl Server {
         self.changed.notify_waiters();
     }
 
+    /// Keeps the readers that claim waiting until the guard is dropped, for a renewal between its
+    /// two round trips.
+    pub(crate) fn hold_reads(self: &Arc<Self>) -> HoldingReads {
+        self.holding.fetch_add(1, Ordering::AcqRel);
+        HoldingReads(Arc::clone(self))
+    }
+
     /// Waits until a read of `reader` would find something, or the server closed.
     pub(crate) async fn readable(&self, reader: ReaderId) {
         loop {
@@ -477,6 +535,17 @@ impl Server {
     }
 }
 
+/// Ends one [`Server::hold_reads`].
+pub(crate) struct HoldingReads(Arc<Server>);
+
+impl Drop for HoldingReads {
+    fn drop(&mut self) {
+        if self.0.holding.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.changed.notify_waiters();
+        }
+    }
+}
+
 impl State {
     /// Whether a read of `reader` finds something now.
     fn readable(&self, server: &Server, reader: ReaderId) -> bool {
@@ -490,6 +559,9 @@ impl State {
                 delay,
                 ..
             }) => {
+                if claim.is_some() && server.holding.load(Ordering::Acquire) > 0 {
+                    return false;
+                }
                 let due = |links: &HashMap<Bytes, Link>, zset: &Option<Bytes>| {
                     zset.as_ref()
                         .and_then(|zset| links.get(zset))
@@ -520,10 +592,7 @@ impl State {
                     || self.keys.list(key, now).is_err()
                     || self.keys.list_len(key, now) > 0
             }
-            Some(Reader::Channel { .. }) | None => {
-                let _ = server;
-                false
-            }
+            Some(Reader::Channel { .. }) | None => false,
         }
     }
 
@@ -787,14 +856,9 @@ impl State {
             return;
         };
         link.due.remove(member);
+        // Both sweeps write the entry back before they remove its member.
         if link.held.remove(member) {
-            match link.kind {
-                // The sweep removes the member first and adds the entry back after: the count
-                // waits for that `XADD`.
-                LinkKind::Delay => *self.readd_holds.entry(link.target.clone()).or_default() += 1,
-                // The recovery sweep pushed the entry back before it removed the member.
-                LinkKind::Recovery(_) => server.released(1),
-            }
+            server.released(1);
         }
     }
 
@@ -808,16 +872,6 @@ impl State {
         let released = std::mem::take(&mut link.held).len();
         if released > 0 {
             server.released(released);
-        }
-    }
-
-    /// Releases the count of a delayed entry its sweep just added back to `key`.
-    fn added_back(&mut self, server: &Server, key: &Bytes) {
-        if let Some(held) = self.readd_holds.get_mut(key)
-            && *held > 0
-        {
-            *held -= 1;
-            server.released(1);
         }
     }
 }

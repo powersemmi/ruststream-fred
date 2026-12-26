@@ -2,7 +2,8 @@
 //! types and `main` is written by hand.
 //!
 //! ```text
-//! cargo run --example manual_redis_testing --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait redis
+//! cargo run --example manual_redis_testing --features testing,ruststream/logging -- run
 //! cargo test --example manual_redis_testing --features testing
 //! ```
 

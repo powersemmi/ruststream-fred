@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example redis_acknowledgement_counts --features testing
-//! cargo run --example redis_acknowledgement_counts --features testing -- run
+//! docker run -p 6379:6379 redis:8.4
+//! cargo run --example redis_acknowledgement_counts --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;

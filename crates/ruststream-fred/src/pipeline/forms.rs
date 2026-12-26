@@ -10,12 +10,15 @@ use fred::clients::{Client, Pipeline, Pool};
 use fred::error::Error;
 use fred::interfaces::{KeysInterface, ListInterface, SortedSetsInterface, StreamsInterface};
 use fred::types::Value;
-use ruststream::AckError;
+use futures::future::join;
+use ruststream::{AckError, IncomingMessage};
+use tokio::time::Instant;
 
 use super::window::{Form, Segment, Sent};
 use crate::delay::DelayConfig;
 use crate::envelope::Envelope;
 use crate::error::RedisError;
+use crate::hold::{Hold, Retry, due_after};
 use crate::list::RedisListMessage;
 #[cfg(feature = "testing")]
 use crate::loopback::InFlight;
@@ -29,7 +32,13 @@ use crate::stream::RequeueMode;
 pub enum StreamOp {
     Ack(String),
     Republish(Vec<(String, Vec<u8>)>),
-    Schedule { score: f64, member: Vec<u8> },
+    Schedule {
+        score: f64,
+        member: Vec<u8>,
+    },
+    /// A retry that keeps the entry pending. It is a script with an answer of its own, so it
+    /// goes beside the settles and into no segment.
+    Hold(Retry),
 }
 
 /// The settle side of a [`RedisStream`](crate::RedisStream) subscription.
@@ -39,6 +48,7 @@ pub struct StreamForm<Env> {
     group: Arc<str>,
     delay: Option<DelayConfig>,
     requeue: RequeueMode,
+    hold: Option<Arc<Hold>>,
     envelope: PhantomData<Env>,
 }
 
@@ -48,12 +58,14 @@ impl<Env: Envelope> StreamForm<Env> {
         group: impl Into<Arc<str>>,
         delay: Option<DelayConfig>,
         requeue: RequeueMode,
+        hold: Option<Arc<Hold>>,
     ) -> Self {
         Self {
             key: key.into(),
             group: group.into(),
             delay,
             requeue,
+            hold,
             envelope: PhantomData,
         }
     }
@@ -75,6 +87,8 @@ impl<Env: Envelope> StreamForm<Env> {
     {
         let one = |queued: Result<(), Error>| (usize::from(queued.is_ok()), queued);
         match op {
+            // Taken out of the settles before they are queued.
+            StreamOp::Hold(_) => (0, Ok(())),
             StreamOp::Ack(id) => one(sink.xack::<(), _, _, _>(&*self.key, &*self.group, id).await),
             StreamOp::Republish(fields) => one(sink
                 .xadd::<(), _, _, _, _>(&*self.key, false, None::<()>, "*", fields)
@@ -133,6 +147,10 @@ impl<Env: Envelope> Form for StreamForm<Env> {
             drop(msg.into_settle());
             return Ok(());
         }
+        if requeue && msg.seeker().hold().is_some() {
+            ops.push(StreamOp::Hold(Self::retry(msg, None)));
+            return Ok(());
+        }
         let (id, body) = msg.into_settle();
         if requeue {
             let fields = body
@@ -151,6 +169,10 @@ impl<Env: Envelope> Form for StreamForm<Env> {
         delay_by: Duration,
         ops: &mut Vec<StreamOp>,
     ) -> Result<(), AckError> {
+        if msg.seeker().hold().is_some() {
+            ops.push(StreamOp::Hold(Self::retry(msg, Some(due_after(delay_by)))));
+            return Ok(());
+        }
         let Some(cfg) = self.delay.as_ref() else {
             if let RequeueMode::LeavePending { .. } = self.requeue {
                 drop(msg.into_settle());
@@ -176,7 +198,7 @@ impl<Env: Envelope> Form for StreamForm<Env> {
     }
 
     async fn close_atomic(&self, segment: &Segment, ops: &mut Vec<StreamOp>) -> Result<(), Error> {
-        for op in ops.drain(..) {
+        for op in ops.extract_if(.., |op| !matches!(op, StreamOp::Hold(_))) {
             match segment {
                 Segment::Plain(pipeline) => self.queue(pipeline, op).await?,
                 Segment::Atomic(pinned) => self.queue(pinned, op).await?,
@@ -190,6 +212,50 @@ impl<Env: Envelope> Form for StreamForm<Env> {
         if ops.is_empty() {
             return sent;
         }
+        let Some(hold) = &self.hold else {
+            self.send_settles(client, ops, &mut sent).await;
+            return sent;
+        };
+        let retries: Vec<Retry> = ops
+            .extract_if(.., |op| matches!(op, StreamOp::Hold(_)))
+            .filter_map(|op| match op {
+                StreamOp::Hold(retry) => Some(retry),
+                _ => None,
+            })
+            .collect();
+        let settles = async {
+            if !ops.is_empty() {
+                self.send_settles(client, ops, &mut sent).await;
+            }
+        };
+        // Boxed so that a flush of acknowledgements alone does not carry the renewal's future:
+        // one allocation for a flush with a retry in it.
+        let holds = async {
+            if retries.is_empty() {
+                (0, Ok(()))
+            } else {
+                Box::pin(hold.retry_all(retries)).await
+            }
+        };
+        let ((), (commands, renewed)) = join(settles, holds).await;
+        sent.commands += commands;
+        if let Err(err) = renewed {
+            sent.failed += 1;
+            sent.first_error.get_or_insert(err);
+        }
+        sent
+    }
+}
+
+impl<Env: Envelope> StreamForm<Env> {
+    /// The retry that keeps `msg`'s entry pending, due at `due`.
+    fn retry(msg: RedisMessage<Env>, due: Option<Instant>) -> Retry {
+        let count = msg.redelivery_count().unwrap_or(0);
+        let (id, _) = msg.into_settle();
+        Retry { id, count, due }
+    }
+
+    async fn send_settles(&self, client: &Client, ops: &mut Vec<StreamOp>, sent: &mut Sent) {
         // An entry that retries is acknowledged only once the copy or the schedule carrying it
         // forward has succeeded, as on the direct path: the writes go out first, and a failed
         // one leaves its entry pending, a duplicate rather than a loss. A flush with no retry
@@ -205,11 +271,11 @@ impl<Env: Envelope> Form for StreamForm<Env> {
                 }
                 op => {
                     let (commands, queued) = self.queue_counted(writes.pipeline(client), op).await;
-                    writes.queued(commands, queued, &mut sent);
+                    writes.queued(commands, queued, sent);
                 }
             }
         }
-        writes.send(&mut acked, &mut sent).await;
+        writes.send(&mut acked, sent).await;
         let settles = client.pipeline();
         if !acked.is_empty()
             && let Err(err) = settles
@@ -220,7 +286,6 @@ impl<Env: Envelope> Form for StreamForm<Env> {
             sent.first_error.get_or_insert(err);
         }
         sent.record(settles.try_all::<Value>().await);
-        sent
     }
 }
 

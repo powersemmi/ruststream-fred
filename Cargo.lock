@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-fred"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-fred-bench"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "fred",
  "futures",
@@ -1906,6 +1906,7 @@ version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",

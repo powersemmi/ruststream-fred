@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! docker run -p 6379:6379 redis:8.4
-//! cargo run --example guide_getting_started --features testing -- run
+//! cargo run --example guide_getting_started --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_fred::stream::prelude::*;

@@ -54,8 +54,9 @@ a claiming subscription refuses to start on an older server.
 
 `XGROUP SETID` moves the cursor. The crate's
 [`RedisGroupSeeker`](api:ruststream_fred::RedisGroupSeeker) uses it, so a seek repositions the
-whole group, not one consumer. A read that was selected under the old cursor is discarded, and
-the next read starts from the new one.
+whole group, not one consumer. What the subscription had read and not yet delivered when the seek
+began is discarded, a read in flight during the seek delivers what lies after the new position, and
+the next read starts from there.
 
 The commands are Redis's own:
 [XREADGROUP](https://redis.io/docs/latest/commands/xreadgroup/),

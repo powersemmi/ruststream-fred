@@ -26,7 +26,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use fred::clients::{Client, Pool};
 use fred::interfaces::{ClientLike, PubsubInterface};
-use fred::types::config::Server;
 use fred::types::{Message, MessageKind, Value};
 use futures::Stream;
 use futures::stream::unfold;
@@ -42,16 +41,18 @@ use ruststream::{
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
-use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::batch::{Member, ReadBatches};
 use crate::broker::{ConnectedRedisBroker, RedisCore};
+use crate::connection::pick;
 use crate::envelope::{Body, Envelope, EnvelopeChoice, Inherited, RustStream};
 use crate::loopback::{InFlight, Tap};
 use crate::partition::{RedisPublishOptions, resolved_headers};
 use crate::pipeline::{PubSubForm, Round, RoundMessage, Window};
 use crate::publisher::joins_round;
+use crate::redirect;
+use crate::resubscribe::Resubscribing;
 use crate::{error::RedisError, message::PARTITION_KEY_HEADER};
 
 /// This form's publish policy, [`RedisPubSubPublish`], under the mount-site name every form gives
@@ -158,6 +159,10 @@ impl PubSubMode {
 /// Describes one Pub/Sub subscription on a single channel, against a [`ConnectedRedisBroker`].
 ///
 /// A glob is [`RedisPubSubPattern`] instead.
+///
+/// The subscription is brought back after its connection drops and, on a cluster, when its node
+/// changes: a sharded one within about 5 seconds of a moved slot or a failover. What is published
+/// in between is lost.
 ///
 /// # Examples
 ///
@@ -401,6 +406,9 @@ impl<Env> RedisPubSub<Env> {
 ///
 /// Patterns are classic-only: sharded Pub/Sub routes by slot and has no `PSUBSCRIBE`, so this
 /// descriptor carries no mode to get wrong.
+///
+/// The subscription is brought back after its connection drops, and on a cluster once its node
+/// leaves it. What is published in between is lost.
 ///
 /// # Examples
 ///
@@ -757,66 +765,6 @@ impl<Env: Envelope> BatchSubscriber for RedisPubSubSubscriber<Env> {
     }
 }
 
-/// What a Pub/Sub subscription's client subscribes to, kept so it can subscribe again.
-pub(crate) enum Resubscribe {
-    Channel(String),
-    ShardedChannel(String),
-    Pattern(String),
-}
-
-/// The dedicated client of a Pub/Sub subscription, and the task that subscribes it again each
-/// time it reconnects.
-///
-/// The server forgets a connection's subscriptions when the connection drops (a restart, a
-/// failover, a killed client), and `fred` reconnects the socket but does not repeat the
-/// `SUBSCRIBE`. Messages published between the drop and the new subscribe reach nobody, which is
-/// what Pub/Sub promises; every later one arrives. The task costs one spawn per subscription and
-/// nothing per message.
-pub(crate) struct Resubscribing {
-    client: Client,
-    resubscribing: JoinHandle<()>,
-}
-
-impl Resubscribing {
-    /// Starts the task on `runtime`. `reconnects` is taken from `client` before its first
-    /// subscribe, so a reconnect that lands in between is not missed.
-    pub(crate) fn new(
-        client: Client,
-        mut reconnects: Receiver<Server>,
-        target: Resubscribe,
-        runtime: &Handle,
-    ) -> Self {
-        let resubscriber = client.clone();
-        let resubscribing = runtime.spawn(async move {
-            loop {
-                match reconnects.recv().await {
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => return,
-                }
-                let (name, outcome) = match &target {
-                    Resubscribe::Channel(name) => (name, resubscriber.subscribe(name).await),
-                    Resubscribe::ShardedChannel(name) => {
-                        (name, resubscriber.ssubscribe(name).await)
-                    }
-                    Resubscribe::Pattern(name) => (name, resubscriber.psubscribe(name).await),
-                };
-                if let Err(error) = outcome {
-                    warn!(
-                        subscription = name.as_str(),
-                        %error,
-                        "a Redis Pub/Sub subscription reconnected but could not subscribe again; \
-                         it receives nothing until its connection drops and reconnects"
-                    );
-                }
-            }
-        });
-        Self {
-            client,
-            resubscribing,
-        }
-    }
-}
-
 /// The wire side of a Pub/Sub subscription: the dedicated client and the channel it feeds.
 pub(crate) struct PubSubWire<Env> {
     /// The channel or the glob it reads, for the warning a lost message raises.
@@ -861,7 +809,7 @@ impl<Env: Envelope> PubSubWire<Env> {
 
     /// The window's client: a connection of the pool the flushes go out on.
     pub(crate) fn round_client(&self) -> Client {
-        self.pool.next().clone()
+        pick(&self.pool).clone()
     }
 
     /// Yields one delivery per message, each with a slot in `window`, telling the window how
@@ -989,7 +937,7 @@ impl<Env> Drop for PubSubWire<Env> {
         }
         // The dedicated client owns a background connection task; close it on a detached task since
         // `drop` cannot await, on the broker's runtime, which is there wherever the drop happens.
-        self.client.resubscribing.abort();
+        self.client.task.abort();
         let client = self.client.client.clone();
         self.runtime.spawn(async move {
             let _ = client.quit().await;
@@ -1364,10 +1312,14 @@ impl<Env: Envelope> RedisPubSubPublisher<Env> {
         headers: &HeaderMap,
         options: Option<&RedisPublishOptions>,
     ) -> Result<(), RedisError> {
-        let mut body = Vec::with_capacity(payload.len());
-        self.envelope
-            .seal(payload, headers, &mut body)
-            .map_err(|err| RedisError::seal(channel, err))?;
+        let seal = || {
+            let mut body = Vec::with_capacity(payload.len());
+            self.envelope
+                .seal(payload, headers, &mut body)
+                .map_err(|err| RedisError::seal(channel, err))?;
+            Ok::<_, RedisError>(body)
+        };
+        let body = seal()?;
         if let Some(round) = self
             .core
             .rounds()
@@ -1378,7 +1330,7 @@ impl<Env: Envelope> RedisPubSubPublisher<Env> {
                 .await
                 .map_err(RedisError::publish);
         }
-        send(&self.core.pool()?, self.mode, channel, body).await
+        send(&self.core.pool()?, self.mode, channel, body, seal).await
     }
 }
 
@@ -1389,15 +1341,21 @@ pub(crate) async fn send(
     mode: PubSubMode,
     channel: &str,
     body: Vec<u8>,
+    reseal: impl FnOnce() -> Result<Vec<u8>, RedisError>,
 ) -> Result<(), RedisError> {
-    let client = pool.next();
-    let channel = channel.to_owned();
-    let _: i64 = match mode {
-        PubSubMode::Classic => client.publish(channel, body).await,
-        PubSubMode::Sharded => client.spublish(channel, body).await,
+    let client = pick(pool);
+    let first: Result<(), _> = match mode {
+        PubSubMode::Classic => client.publish(channel.to_owned(), body).await,
+        PubSubMode::Sharded => client.spublish(channel.to_owned(), body).await,
+    };
+    // Only `SPUBLISH` is routed by a slot, so only it can be redirected.
+    match first {
+        Err(err) if redirect::refused(&err) => client
+            .spublish(channel.to_owned(), reseal()?)
+            .await
+            .map_err(RedisError::publish),
+        other => other.map_err(RedisError::publish),
     }
-    .map_err(RedisError::publish)?;
-    Ok(())
 }
 
 #[cfg(test)]

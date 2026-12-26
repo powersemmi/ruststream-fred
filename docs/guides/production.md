@@ -18,6 +18,7 @@ This guide configures the broker for both.
 ```
 
 The deployment provides the address and the credentials in environment variables, so no secret sits in the source.
+An unset variable stops the service at startup with an error that names it.
 [`credentials`](../components/broker/authentication.md) sets an ACL user and its password, and it works on every topology.
 It is the only way to authenticate a cluster or a sentinel set, whose seed lists carry no password.
 On a standalone server it wins over a user and a password written into the URL.
@@ -95,8 +96,7 @@ What a subscription does once its connection is back:
   If the server lost the consumer group, as on a restart that kept no data, the subscription creates the group again and reads the stream from its start.
 - A Pub/Sub subscription subscribes again.
   Messages published while it was disconnected are lost, as Pub/Sub never keeps them.
-- A sharded Pub/Sub subscription on a cluster is not restored after a resharding moves its channel's slot to another node.
-  The server ends that subscription without dropping the connection, so nothing reconnects; restart the service after a resharding.
+  On a cluster it also subscribes again [when its node changes](../components/broker/cluster.md#pubsub-when-nodes-change), with no connection dropped.
 
 For another reconnection policy, or any other setting the builders do not reach, build a `fred` `Pool` yourself and wrap it with [`from_pool`](../components/broker/from-pool.md).
 The subscriptions' own connections then reconnect by that pool's policy.

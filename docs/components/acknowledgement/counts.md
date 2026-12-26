@@ -1,5 +1,5 @@
 ---
-sidebar_position: 4
+sidebar_position: 5
 title: Counts
 description: "The claiming modes report Redis's delivery count and idle time as headers, and a cap reads that count."
 ---
@@ -19,6 +19,7 @@ A `reclaim` delivery reports the count including itself.
 The runtime reads the same count through [`redelivery_count`](api:ruststream::IncomingMessage::redelivery_count), which counts the current delivery in both modes.
 That is the count a [`max_attempts`](./dead-letter.md) cap reads.
 An entry a crashed worker took and never settled counts towards the cap, although no process saw it fail.
+A [retry](./index.md) keeps the entry, so the count goes on from delivery to delivery, and the wait of a [`retry_after`](./retry-after.md#a-held-entry) adds nothing to it.
 A reclaiming read that found entries issues one `XPENDING` to learn their counts.
 Every other subscription has no count from Redis, and its cap counts through the runtime's retry-count header instead.
 

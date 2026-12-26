@@ -37,25 +37,27 @@ Redis 没有单条消息的延迟，没有死信结构，投递次数也只存�
 </TabItem>
 </Tabs>
 
-流上的 `retry` 向流追加一份条目的副本，并确认原条目。
-在其他结构上，它做该结构允许的事：
+`new` 流订阅上的 `retry` 向流追加一份条目的副本，并确认原条目。
+在其他订阅上，它做该订阅允许的事：
 
 | 订阅 | 没有上限时的 `retry` |
 |---|---|
-| [`RedisStream::new`](../components/streams/index.md)、[`reclaim`](../components/streams/reclaim.md) | 向流追加一份副本 |
+| [`RedisStream::new`](../components/streams/index.md) | 向流追加一份副本 |
 | [`RedisStream::claiming`](../components/streams/claiming.md) | 条目保持待处理，`min_idle` 之后回来 |
+| [`RedisStream::reclaim`](../components/streams/reclaim.md) | 条目保持待处理，立即回来 |
 | [`RedisList::reliable`](../components/lists/reliable.md) | 条目移回列表 |
 | [`RedisList::new`](../components/lists/index.md)、[`RedisPubSub`](../components/pubsub/index.md) | 什么也不做：消息丢失 |
 
-声明了上限时，除认领订阅外，每种订阅上的 `retry` 都变成一份副本，这样次数随消息一起传递；认领的条目带有 Redis 自己的计数。
+声明了上限时，除认领订阅和回收订阅外，每种订阅上的 `retry` 都变成一份副本，这样次数随消息一起传递；这两种订阅读取 Redis 自己的计数。
 
 ## 保存延迟的三种方式 {/* #three-ways-to-keep-a-delay */}
 
-`retry_after` 结算这次投递，并要求在延迟之后再投递一次。
+`retry_after` 要求在延迟之后再投递一次。
 订阅用三种方式之一保存这个延迟。
 
 框架自己的方式不需要在描述符上做任何设置。
-运行时持有一份副本，延迟一到就把它发布回流的键。
+运行时结算这次投递，持有一份副本，延迟一到就把它发布回流的键。
+`new` 订阅、列表和 Pub/Sub 用的是这种方式。
 副本带有重试次数消息头 [`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER)，其值加一。
 副本存在于进程中，所以在延迟结束前停止的服务会丢失它。
 
@@ -67,7 +69,7 @@ Redis 没有单条消息的延迟，没有死信结构，投递次数也只存�
 分值是挂钟时间的毫秒数，所以服务各主机的时钟需要一致。
 `ttl` 让被放弃的集合过期，它必须比最长的延迟还长，否则条目会在到期之前丢失。
 
-[认领](../components/streams/claiming.md)订阅是第三种方式，它不需要集合。
+[认领](../components/streams/claiming.md)订阅或[回收](../components/streams/reclaim.md)订阅是第三种方式，它既不需要集合，也不做副本。
 
 <Tabs groupId="api">
 <TabItem value="macros" label="宏">
@@ -84,11 +86,11 @@ Redis 没有单条消息的延迟，没有死信结构，投递次数也只存�
 </TabItem>
 </Tabs>
 
-重试把条目留在组的待处理列表中，空闲满 `min_idle` 后，订阅自己的下一次读取会把它取回。
+重试把条目留在组的待处理列表中，由订阅自己的读取取回。
 不复制任何东西，条目保留原有的 id。
-这种方式唯一能提供的等待时间就是 `min_idle`，所以更短的延迟会向上取到它，更长的延迟会被截短到它。
-因此，`process_priority_refund` 把 `min_idle` 设为退避时间。
-指定了 `DurableZset` 的认领订阅则按要求保存每个延迟。
+`retry_after` 在延迟过去之后把它取回，延迟可以短于或长于 `min_idle`，在此之前服务会[扣住它](../components/acknowledgement/retry-after.md#a-held-entry)。
+`retry` 在它空闲满 `min_idle` 后取回；在回收订阅上则立即取回。
+延迟只和服务活得一样久：崩溃或重启之后，条目在 `min_idle` 之后回来。
 
 ## 上限与死信流 {/* #the-cap-and-the-dead-letter-stream */}
 
@@ -114,12 +116,12 @@ Redis 没有单条消息的延迟，没有死信结构，投递次数也只存�
 被丢弃的退款完成结算，不会去任何地方；`refunds.dlq` 只存放用完了尝试次数的退款。
 
 上限读取一个次数，次数从哪里来取决于订阅。
-认领订阅读取 Redis 为条目保存的[投递次数](../components/acknowledgement/counts.md)。
+认领订阅和回收订阅读取 Redis 为条目保存的[投递次数](../components/acknowledgement/counts.md)。
 这个次数包括停止的工作者经历的投递，所以导致工作者崩溃的退款也计入上限。
 其他每种订阅读取运行时发布的副本上的重试次数消息头，延迟集合也会在每一轮把它加一。
 
 重放条目的 [seek](../components/positions/seek.md) 会把它们作为新的投递再次发出。
-Redis 从 1 开始重新计算这类条目的投递次数，所以认领订阅从重放时起计算上限；重试次数消息头不变。
+Redis 从 1 开始重新计算这类条目的投递次数，所以认领订阅和回收订阅从重放时起计算上限；重试次数消息头不变。
 
 ## 读取死信 {/* #reading-the-dead-letters */}
 

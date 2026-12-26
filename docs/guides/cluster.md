@@ -118,6 +118,20 @@ The two modes do not reach each other: a sharded message never reaches a classic
 A publisher of the channel uses the subscription's mode.
 A [pattern subscription](../components/pubsub/pattern.md) is classic only.
 
+## While slots move
+
+A resharding moves slots between primaries while the service runs.
+Retry a failed publish from the handler, and make the handler safe to run twice for one entry.
+
+A publish to a moving slot can fail, and reads of that slot pause, up to 5 seconds at a time, until the move is over.
+An entry whose acknowledgement was refused comes back to a [`claiming`](../components/streams/claiming.md) or [`reclaim`](../components/streams/reclaim.md) subscription, or through a list [recovery set](../components/lists/recovery.md).
+An entry [held for a delay](../components/acknowledgement/retry-after.md#a-held-entry) can come back early, once it has been idle `min_idle`.
+A sharded Pub/Sub subscription follows its channel's slot: it misses what is published for up to about 5 seconds, and receives nothing twice.
+Other slots go on as before.
+
+The [cluster](../components/broker/cluster.md#while-slots-move) page lists what a service sees, and the log lines that go with it.
+A pool you build yourself needs [`max_redirections: 0`](../components/broker/from-pool.md#on-a-cluster).
+
 ## Testing a cluster service
 
 The tests start the production app under `TestApp::start`, with the cluster broker.

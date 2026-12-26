@@ -14,6 +14,7 @@ import TabItem from '@theme/TabItem';
 Every subscription of the channel receives every message, in this service and in any other.
 Redis keeps nothing: a message published while no subscription is connected is gone.
 After a dropped connection the subscription subscribes again, and the messages published while it was down are not delivered.
+On a cluster it also subscribes again [when its node changes](../broker/cluster.md#pubsub-when-nodes-change).
 An outcome settles nothing: an ack, a retry and a drop all report [`AckError::Unsupported`](api:ruststream::AckError::Unsupported), and the runtime logs a warning for each.
 A [`retry_after`](../acknowledgement/retry-after.md) still comes back, as a copy the runtime publishes to the channel.
 A subscription holds the messages that arrive while its handler is busy in a [buffer](./buffer.md).

@@ -7,6 +7,11 @@
 //! `RUSTSTREAM_REQUIRE_LIVE`, and under that flag every skip becomes a failure naming the
 //! variable it wanted.
 
+pub(crate) mod acl;
+pub(crate) mod cluster;
+pub(crate) mod log;
+pub(crate) mod proxy;
+
 /// The variable a job sets to say it stood the servers up, so skipping past them is a defect.
 pub(crate) const REQUIRE_LIVE: &str = "RUSTSTREAM_REQUIRE_LIVE";
 

@@ -13,6 +13,7 @@ use tokio::time::Instant;
 use super::args::{
     Args, bulk, float_text, int, not_integer, ok, server_error, syntax, text_of, wrong_type,
 };
+use super::scripts;
 use super::streams::Stream;
 use super::{Server, State, VERSION};
 
@@ -251,6 +252,10 @@ impl State {
             ("XACK", _) => self.xack(server, &mut args, now),
             ("XREADGROUP", _) => self.xreadgroup(server, &mut args, now),
             ("XAUTOCLAIM", _) => self.xautoclaim(server, &mut args, now),
+            ("XCLAIM", _) => self.xclaim(server, &mut args, now),
+            ("EVAL", _) => self.eval(server, &mut args, now),
+            ("EVALSHA", _) => self.evalsha(server, &mut args, now),
+            ("SCRIPT", sub) => self.script(sub, &mut args),
             ("XPENDING", _) => self.xpending(&mut args, now),
             ("XGROUP", Some(sub)) => self.xgroup(server, sub, &mut args, now),
             _ => Err(server_error(format!(
@@ -314,11 +319,9 @@ impl State {
                     name == "SPUBLISH",
                 )))
             }
-            "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" | "SCRIPT"
-            | "FUNCTION" => Err(server_error(format!(
-                "ERR {name} is not available in process: the in-process Redis runs no scripts or \
-                 functions; test this handler against a real server"
-            ))),
+            "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" | "FUNCTION" => {
+                Err(scripts::refused(name))
+            }
             _ => return Ok(None),
         };
         reply.map(Some)
@@ -634,6 +637,25 @@ impl State {
                 Ok(int(self.keys.zset(&key, now)?.map_or(0, HashMap::len)))
             }
             "ZRANGEBYSCORE" => self.zrangebyscore(args, now),
+            // The whole set in one page, which the protocol allows: `COUNT` is a hint.
+            "ZSCAN" => {
+                let key = args.bytes()?;
+                let _cursor = args.bytes()?;
+                if args.word("COUNT") {
+                    args.int()?;
+                }
+                args.done()?;
+                let members = self.keys.zset(&key, now)?.into_iter().flatten();
+                let page = members
+                    .flat_map(|(member, score)| {
+                        [bulk(member.clone()), bulk(Bytes::from(float_text(*score)))]
+                    })
+                    .collect();
+                Ok(Value::Array(vec![
+                    bulk(Bytes::from_static(b"0")),
+                    Value::Array(page),
+                ]))
+            }
             "ZREMRANGEBYSCORE" => {
                 let key = args.bytes()?;
                 let (min, max) = (Bound::parse(args)?, Bound::parse(args)?);
@@ -776,7 +798,7 @@ impl State {
     fn zadd(&mut self, server: &Server, args: &mut Args<'_>, now: Instant) -> Result<Value, Error> {
         let key = args.bytes()?;
         let (mut only_new, mut only_old, mut changed) = (false, false, false);
-        let (mut greater, mut less) = (false, false);
+        let (mut greater, mut less, mut increment) = (false, false, false);
         loop {
             if args.word("NX") {
                 only_new = true;
@@ -789,9 +811,7 @@ impl State {
             } else if args.word("LT") {
                 less = true;
             } else if args.word("INCR") {
-                return Err(server_error(
-                    "ERR ZADD INCR is not available in process; use ZINCRBY",
-                ));
+                increment = true;
             } else {
                 break;
             }
@@ -810,12 +830,30 @@ impl State {
         if pairs.is_empty() {
             return Err(args.arity());
         }
+        if increment && pairs.len() > 1 {
+            return Err(server_error(
+                "ERR INCR option supports a single increment-element pair",
+            ));
+        }
         let zset = self.keys.zset_mut(&key, now, true)?.expect("created");
         let mut added = 0;
         let mut updated = 0;
         let mut written = Vec::new();
-        for (score, member) in pairs {
-            match zset.get(&member).copied() {
+        // With `INCR` the reply is the member's new score, or nil when an option left it alone.
+        let mut incremented = None;
+        for (mut score, member) in pairs {
+            let held = zset.get(&member).copied();
+            if increment {
+                score += held.unwrap_or(0.0);
+                if score.is_nan() {
+                    return Err(server_error("ERR resulting score is not a number (NaN)"));
+                }
+                let applies = held.map_or(!only_old, |held| {
+                    !only_new && (!greater || score > held) && (!less || score < held)
+                });
+                incremented = applies.then_some(score);
+            }
+            match held {
                 None if !only_old => {
                     zset.insert(member.clone(), score);
                     added += 1;
@@ -838,6 +876,11 @@ impl State {
         self.keys.drop_empty(&key);
         for (member, score) in written {
             self.arm_link(server, &key, &member, score);
+        }
+        if increment {
+            return Ok(
+                incremented.map_or(Value::Null, |score| bulk(Bytes::from(float_text(score))))
+            );
         }
         Ok(int(if changed { added + updated } else { added }))
     }
@@ -939,6 +982,13 @@ fn keys_of(name: &str, sub: Option<&str>, values: &[Value]) -> Vec<Bytes> {
     match (name, sub) {
         ("DEL" | "UNLINK" | "EXISTS" | "MGET", _) => texts().collect(),
         ("LMOVE" | "BLMOVE" | "RPOPLPUSH" | "BRPOPLPUSH", _) => texts().take(2).collect(),
+        ("EVAL" | "EVALSHA", _) => {
+            let keys = values
+                .get(1)
+                .and_then(|count| super::args::int_of(count).ok())
+                .map_or(0, |count| usize::try_from(count).unwrap_or(0));
+            texts().skip(2).take(keys).collect()
+        }
         ("BRPOP" | "BLPOP", _) => {
             let keys: Vec<Bytes> = texts().collect();
             keys[..keys.len().saturating_sub(1)].to_vec()
@@ -955,7 +1005,7 @@ fn keys_of(name: &str, sub: Option<&str>, values: &[Value]) -> Vec<Bytes> {
         (
             "PING" | "ECHO" | "QUIT" | "RESET" | "SELECT" | "CLIENT" | "INFO" | "PUBLISH"
             | "SUBSCRIBE" | "PSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "FLUSHALL" | "FLUSHDB"
-            | "READONLY" | "READWRITE" | "MULTI" | "EXEC" | "DISCARD",
+            | "READONLY" | "READWRITE" | "MULTI" | "EXEC" | "DISCARD" | "SCRIPT",
             _,
         ) => Vec::new(),
         _ => texts().take(1).collect(),

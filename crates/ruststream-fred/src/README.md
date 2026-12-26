@@ -126,7 +126,9 @@ item's own documentation keeps the detail.
 ## Acknowledgement
 
 - [Acknowledgement][c-acknowledgement]: what `ack` and `nack` do on each form.
-- [retry_after][c-retry-after]: a delayed retry through the runtime's copy.
+- [retry_after][c-retry-after]: a delayed retry, a held pending entry or the runtime's copy.
+- [verify_owner][c-verify-owner]: [`RedisStream::verify_owner`], a held entry checked and extended
+  in one step on the server.
 - [DelayedRetry][c-delayed-retry]: [`DelayedRetry`], a delay queue that survives a restart.
 - [dead_letter][c-dead-letter]: the retry cap and where a spent message goes.
 - [Counts][c-counts]: [`DELIVERY_COUNT_HEADER`] and [`IDLE_MS_HEADER`] from the claiming modes.
@@ -236,6 +238,7 @@ for the sentinels, and `credential-provider` rotating credentials through a call
 [c-buffer]: https://powersemmi.github.io/ruststream-fred/latest/components/pubsub/buffer/
 [c-acknowledgement]: https://powersemmi.github.io/ruststream-fred/latest/components/acknowledgement/
 [c-retry-after]: https://powersemmi.github.io/ruststream-fred/latest/components/acknowledgement/retry-after/
+[c-verify-owner]: https://powersemmi.github.io/ruststream-fred/latest/components/acknowledgement/verify-owner/
 [c-delayed-retry]: https://powersemmi.github.io/ruststream-fred/latest/components/acknowledgement/delayed-retry/
 [c-dead-letter]: https://powersemmi.github.io/ruststream-fred/latest/components/acknowledgement/dead-letter/
 [c-counts]: https://powersemmi.github.io/ruststream-fred/latest/components/acknowledgement/counts/

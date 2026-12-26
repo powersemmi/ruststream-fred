@@ -92,8 +92,9 @@ A handler moves its group while the service runs through the [seek handle](../co
 
 A producer floods the `alerts` stream by mistake, and an operator appends a halt marker while the flood goes on.
 `notify` reads the marker and moves the group to the tail, so the alerts that follow the marker in the stream are never sent.
-The seek takes effect as soon as it returns.
-Entries the old cursor had already selected are discarded, not delivered, and a subscription blocked in `XREADGROUP` reads under the new cursor within one `block` interval.
+`seek` returns once Redis has moved the cursor, and a subscription blocked in `XREADGROUP` reads under the new cursor within one `block` interval.
+Entries read and not yet delivered when the seek began are discarded.
+A read in flight during the seek delivers what lies after the new position, so a seek back can deliver those entries twice, and ahead of the replayed ones.
 
 A batch handler reads the same handle with `ctx.context(keys::SeekHandle)` on its batch context.
 
@@ -101,16 +102,17 @@ A batch handler reads the same handle with `ctx.context(keys::SeekHandle)` on it
 
 A delivery knows its own position: [`Ctx<keys::Position>`](../components/positions/seek.md) is the cursor that redelivers it.
 A seek to it delivers the same entry again, then the entries after it, in stream order.
-A handler that must keep order on a transient failure can seek there instead of returning `retry`, because on a stream `retry` appends a copy at the tail.
+A handler that must keep order on a transient failure can seek there instead of returning `retry`, because on a `new` stream subscription `retry` appends a copy at the tail.
 [`Ctx<keys::EntryId>`](../components/positions/entry-id.md) is the entry's own id, and `RedisGroupPosition::after(id)` builds a position from an id stored elsewhere.
 
 ## What a seek leaves alone
 
 A seek moves the cursor and nothing else.
 
-- An entry delivered and not acknowledged stays in the group's pending entries list, and a [reclaim](../components/streams/reclaim.md) or [claiming](../components/streams/claiming.md) subscription still finds it.
+- An entry delivered and not acknowledged stays in the group's pending entries list, and a [reclaim](../components/streams/reclaim.md) or [claiming](../components/streams/claiming.md) subscription still finds it. That includes what was read and then stepped over by a seek forward; a `new` subscription never takes it again.
 - A copy waiting in a [delay](../components/acknowledgement/delayed-retry.md) set is appended when it falls due, wherever the group reads.
-- A replayed entry is read as a new delivery, and Redis counts its deliveries from one again. A claiming subscription caps its attempts from the replay on, and the framework's own retry count does not move.
+- An entry a claiming or reclaiming subscription [holds](../components/acknowledgement/retry-after.md#a-held-entry) for a delay stays pending until it falls due.
+- A replayed entry is read as a new delivery, and Redis counts its deliveries from one again. A claiming or reclaiming subscription caps its attempts from the replay on, and the framework's own retry count does not move.
 
 ## Retention
 

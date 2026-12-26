@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! docker run -p 6379:6379 redis:8.4
-//! cargo run --example guide_interop --features testing -- run
+//! cargo run --example guide_interop --features testing,json,ruststream/logging -- run
 //! redis-cli XADD orders '*' _payload '{"id":1,"email":"ann@example.com"}'
 //! redis-cli LPOP emails
 //! ```

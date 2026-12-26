@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fred::interfaces::{KeysInterface, ListInterface, SortedSetsInterface, StreamsInterface};
-use fred::types::Expiration;
 use fred::types::sorted_sets::Ordering as ZOrdering;
+use fred::types::{Expiration, SetOptions};
 use futures::{Stream, StreamExt};
 use ruststream::runtime::{App, AppInfo, HandlerOutcome, PublishExt, RustStream};
 use ruststream::subscriber;
@@ -1089,6 +1089,35 @@ async fn zadd_moves_a_score_only_in_the_direction_it_names() {
     assert!((score - 9.0).abs() < f64::EPSILON, "got {score}");
 }
 
+/// `ZADD XX INCR` moves an existing member's score on and answers the new one, and answers nothing
+/// for a member that is gone, which stays gone: the claim of a sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zadd_incr_steps_an_existing_member_alone() {
+    let broker = connected().await;
+    let pool = broker.pool_handle().expect("pool");
+    let _: i64 = pool
+        .zadd("claimed", None, None, false, false, (5.0, "m"))
+        .await
+        .expect("zadd");
+    let step = async |by: f64, member: &str| -> Option<f64> {
+        pool.zadd(
+            "claimed",
+            Some(SetOptions::XX),
+            None,
+            false,
+            true,
+            (by, member),
+        )
+        .await
+        .expect("zadd")
+    };
+    assert_eq!(step(10.0, "m").await, Some(15.0));
+    assert_eq!(step(-3.0, "m").await, Some(12.0));
+    assert_eq!(step(10.0, "gone").await, None);
+    let held: u64 = pool.zcard("claimed").await.expect("zcard");
+    assert_eq!(held, 1);
+}
+
 /// A sharded publish reaches the sharded subscriptions only. The classic side listens through a
 /// pattern: one service cannot read a channel name both ways, which the route table refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1684,6 +1713,50 @@ async fn a_list_recovery_without_min_idle_is_refused_in_process_too() {
     assert!(format!("{err}").contains("needs a min_idle"), "got {err}");
 }
 
+/// The comparison of the processing list with the recovery set runs on the in-process server too:
+/// an entry no claim tracks comes back, equal payloads once each. A read there waits for an entry,
+/// so later entries are what wake it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untracked_entry_is_recovered_in_process() {
+    let broker = connected().await;
+    let pool = broker.pool_handle().expect("pool");
+    for body in ["same", "same", "other"] {
+        let _: i64 = pool
+            .lpush("untracked.processing", body)
+            .await
+            .expect("lpush");
+    }
+    let mut consumer = broker
+        .subscribe_list(
+            RedisList::new("untracked")
+                .reliable()
+                .min_idle(Duration::from_millis(100))
+                .recovery_zset("untracked.claims")
+                .block(Duration::from_millis(20)),
+        )
+        .await
+        .expect("subscribe");
+    let mut stream = Box::pin(consumer.stream());
+    let mut bodies = Vec::new();
+    for tick in 0..3 {
+        let _: i64 = pool.lpush("untracked", "tick").await.expect("lpush");
+        // The first two wakes look, the third finds the tracked entries due.
+        let owed = if tick == 2 { 4 } else { 1 };
+        for _ in 0..owed {
+            let message: ruststream_fred::list::RedisListMessage = next_message(&mut stream).await;
+            bodies.push(message.payload().to_vec());
+            message.ack().await.expect("ack");
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    bodies.retain(|body| body != b"tick");
+    bodies.sort();
+    assert_eq!(bodies, [&b"other"[..], b"same", b"same"]);
+    let left: u64 = pool.llen("untracked.processing").await.expect("llen");
+    let claims: u64 = pool.zcard("untracked.claims").await.expect("zcard");
+    assert_eq!((left, claims), (0, 0));
+}
+
 /// A pattern registration that names no destination for its copies refuses to start, because the
 /// descriptor addresses none itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1697,4 +1770,54 @@ async fn a_pattern_registration_without_a_destination_refuses_to_start() {
         format!("{err}").contains("names no destination"),
         "got {err}"
     );
+}
+
+/// A reclaim that still holds an earlier batch learns the counts of the next one: the entries in
+/// flight come first in the consumer's pending list and must not take the places of the new ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reclaim_counts_the_entries_behind_those_in_flight() {
+    let broker = connected().await;
+    let mut fresh = broker
+        .subscribe(RedisStream::new("held").group("workers").consumer("dead"))
+        .await
+        .expect("subscribe fresh");
+    let mut reclaim = broker
+        .subscribe(
+            RedisStream::reclaim("held", Duration::from_millis(200))
+                .group("workers")
+                .consumer("rescuer")
+                .block(Duration::from_millis(20)),
+        )
+        .await
+        .expect("subscribe reclaim");
+    let mut fresh = Box::pin(fresh.stream());
+
+    for body in [b"1", b"2", b"3", b"4"] {
+        broker
+            .publisher()
+            .publish(OutgoingMessage::new("held", body), None)
+            .await
+            .expect("publish");
+        // Taken by a worker that never settles it.
+        drop(next_message::<_, RedisMessage>(&mut fresh).await);
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let mut batches = lent(reclaim.batches(nonzero!(2)));
+    let first = tokio::time::timeout(WAIT, batches.next())
+        .await
+        .expect("batch within timeout")
+        .expect("stream has next")
+        .expect("batch ok");
+    let second = tokio::time::timeout(WAIT, batches.next())
+        .await
+        .expect("batch within timeout")
+        .expect("stream has next")
+        .expect("batch ok");
+    let counts: Vec<_> = first
+        .iter()
+        .chain(&second)
+        .map(IncomingMessage::redelivery_count)
+        .collect();
+    assert_eq!(counts, [Some(2); 4]);
 }
