@@ -412,6 +412,15 @@ path = "examples/manual/redis_acknowledgement.rs"
 required-features = ["testing"]
 
 [[example]]
+name = "redis_acknowledgement_verify_owner"
+required-features = ["testing"]
+
+[[example]]
+name = "manual_redis_acknowledgement_verify_owner"
+path = "examples/manual/redis_acknowledgement_verify_owner.rs"
+required-features = ["testing"]
+
+[[example]]
 name = "redis_acknowledgement_retries"
 required-features = ["testing"]
 

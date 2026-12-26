@@ -1,5 +1,5 @@
 ---
-sidebar_position: 3
+sidebar_position: 4
 title: dead_letter
 description: "max_attempts caps deliveries and dead_letter names where a spent message goes, written with its own form's command."
 ---

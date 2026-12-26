@@ -1,5 +1,5 @@
 ---
-sidebar_position: 4
+sidebar_position: 5
 title: Counts
 description: "The claiming modes report Redis's delivery count and idle time as headers, and a cap reads that count."
 ---

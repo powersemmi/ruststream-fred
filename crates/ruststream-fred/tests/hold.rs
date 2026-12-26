@@ -8,13 +8,12 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::error::Error;
-use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use fred::clients::Pool;
-use fred::interfaces::{ClientLike, KeysInterface, SortedSetsInterface, StreamsInterface};
+use fred::interfaces::{ClientLike, KeysInterface, StreamsInterface};
 use fred::types::{ClusterHash, CustomCommand, Value};
 use futures::{Stream, StreamExt};
 use ruststream::runtime::RETRY_COUNT_HEADER;
@@ -33,17 +32,14 @@ use tokio::runtime::Handle;
 use tokio::time::timeout;
 
 use crate::live;
-use crate::live::acl::{acl, with_user};
-use crate::live::cluster::{command, moving};
 use crate::live::log::Log;
-use crate::live::proxy::Proxy;
 
-const MIN_IDLE: Duration = Duration::from_secs(2);
-const SHORT: Duration = Duration::from_millis(1200);
-const LONG: Duration = Duration::from_secs(5);
+pub(crate) const MIN_IDLE: Duration = Duration::from_secs(2);
+pub(crate) const SHORT: Duration = Duration::from_millis(1200);
+pub(crate) const LONG: Duration = Duration::from_secs(5);
 /// How far before and after a due time the bodies look.
-const SLACK: Duration = Duration::from_millis(500);
-const BLOCK: Duration = Duration::from_millis(100);
+pub(crate) const SLACK: Duration = Duration::from_millis(500);
+pub(crate) const BLOCK: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Deserialize, Outgoing, PartialEq, Serialize)]
 #[outgoing(name = "hold.short")]
@@ -87,21 +83,6 @@ fn count<C, S>(ctx: &Context<'_, C, S>) -> u64 {
         .unwrap_or_default()
 }
 
-#[subscriber(RedisStream::claiming("hold.short", MIN_IDLE).group("workers").block(BLOCK))]
-async fn short(_order: &Short) -> HandlerOutcome {
-    HandlerOutcome::retry_after(SHORT)
-}
-
-#[subscriber(RedisStream::claiming("hold.long", MIN_IDLE).group("workers").block(BLOCK))]
-async fn long(_order: &Long) -> HandlerOutcome {
-    HandlerOutcome::retry_after(LONG)
-}
-
-#[subscriber(RedisStream::claiming("hold.bare", MIN_IDLE).group("workers").block(BLOCK))]
-async fn bare(_order: &Bare) -> HandlerOutcome {
-    HandlerOutcome::retry_after(SHORT)
-}
-
 #[subscriber(RedisStream::new("hold.seed").group("workers").block(BLOCK))]
 async fn seed(seed: &Seed, ctx: &mut Context<'_, StreamContext>) -> HandlerOutcome {
     leave_pending(ctx.context(keys::FredPool).clone(), &seed.key).await
@@ -121,76 +102,6 @@ async fn leave_pending(pool: Pool, key: &str) -> HandlerOutcome {
     HandlerOutcome::ack()
 }
 
-#[subscriber(RedisStream::reclaim("hold.again", MIN_IDLE).group("workers").block(BLOCK))]
-async fn again(
-    _order: &Short,
-    ctx: &mut Context<'_>,
-    Out(audit): Out<impl Publisher, Audit>,
-) -> HandlerOutcome {
-    let seen = Seen { count: count(ctx) };
-    let _ = audit.message(&seen).publish().await;
-    HandlerOutcome::retry()
-}
-
-#[subscriber(RedisStream::reclaim("hold.later", MIN_IDLE).group("workers").block(BLOCK))]
-async fn later(
-    _order: &Long,
-    ctx: &mut Context<'_>,
-    Out(audit): Out<impl Publisher, Audit>,
-) -> HandlerOutcome {
-    let seen = Seen { count: count(ctx) };
-    let _ = audit.message(&seen).publish().await;
-    HandlerOutcome::retry_after(SHORT)
-}
-
-#[subscriber(RedisStream::reclaim("hold.bare.again", MIN_IDLE).group("workers").block(BLOCK))]
-async fn bare_again(_order: &Bare) -> HandlerOutcome {
-    HandlerOutcome::retry()
-}
-
-fn app(url: &str) -> impl App<State = ()> {
-    RustStream::new(AppInfo::new("hold", "0.1.0")).with_broker(RedisBroker::standalone(url), |b| {
-        b.include(short)
-            .max_attempts(nonzero!(3u32))
-            .dead_letter("hold.short.dead")
-            .include(long)
-            .max_attempts(nonzero!(3u32))
-            .dead_letter("hold.long.dead")
-            .include(bare.envelope(NoOp))
-            .max_attempts(nonzero!(3u32))
-    })
-}
-
-/// The same subscriptions in pipelined windows, one of each mode atomic.
-fn windowed_app(url: &str) -> impl App<State = ()> {
-    RustStream::new(AppInfo::new("hold", "0.1.0")).with_broker(RedisBroker::standalone(url), |b| {
-        b.include(short.pipeline())
-            .max_attempts(nonzero!(3u32))
-            .dead_letter("hold.short.dead")
-            .include(long.pipeline().atomic())
-            .max_attempts(nonzero!(3u32))
-            .dead_letter("hold.long.dead")
-            .include(bare.envelope(NoOp))
-            .max_attempts(nonzero!(3u32))
-    })
-}
-
-fn windowed_reclaim_app(url: &str) -> impl App<State = ()> {
-    RustStream::new(AppInfo::new("hold", "0.1.0")).with_broker(RedisBroker::standalone(url), |b| {
-        b.include(seed)
-            .include(again.pipeline())
-            .out(Audit, Publish)
-            .max_attempts(nonzero!(3u32))
-            .dead_letter("hold.again.dead")
-            .include(later.pipeline().atomic())
-            .out(Audit, Publish)
-            .max_attempts(nonzero!(3u32))
-            .dead_letter("hold.later.dead")
-            .include(bare_again.envelope(NoOp))
-            .max_attempts(nonzero!(3u32))
-    })
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_window_holds_the_entries_it_retries_in_process() -> Result<(), Box<dyn Error>> {
     let tb = TestApp::start(windowed_app("redis://localhost:6379")).await?;
@@ -199,22 +110,188 @@ async fn a_window_holds_the_entries_it_retries_in_process() -> Result<(), Box<dy
     a_reclaim_retry_makes_no_copy(tb).await
 }
 
-/// Apart from the claiming ones, for a server older than `XREADGROUP CLAIM`.
-fn reclaim_app(url: &str) -> impl App<State = ()> {
-    RustStream::new(AppInfo::new("hold", "0.1.0")).with_broker(RedisBroker::standalone(url), |b| {
-        b.include(seed)
-            .include(again)
-            .out(Audit, Publish)
-            .max_attempts(nonzero!(3u32))
-            .dead_letter("hold.again.dead")
-            .include(later)
-            .out(Audit, Publish)
-            .max_attempts(nonzero!(3u32))
-            .dead_letter("hold.later.dead")
-            .include(bare_again.envelope(NoOp))
-            .max_attempts(nonzero!(3u32))
-    })
+#[tokio::test(start_paused = true)]
+async fn a_window_holds_the_entries_it_retries_with_verify_owner_in_process()
+-> Result<(), Box<dyn Error>> {
+    let tb = TestApp::start(verify_owner::windowed_app("redis://localhost:6379")).await?;
+    a_claiming_retry_waits_the_delay_and_reaches_its_dead_letter(tb).await?;
+    let tb = TestApp::start(verify_owner::windowed_reclaim_app("redis://localhost:6379")).await?;
+    a_reclaim_retry_makes_no_copy(tb).await
 }
+
+/// The subscriptions that hold entries, once for each way of renewing them: `$step` is what the
+/// descriptor adds for it. Both have the same stream names.
+macro_rules! holding {
+    ($way:ident $(, $step:ident)?) => {
+        mod $way {
+            use super::*;
+
+            #[subscriber(RedisStream::claiming("hold.short", MIN_IDLE).group("workers").block(BLOCK)$(.$step())?)]
+            pub(super) async fn short(_order: &Short) -> HandlerOutcome {
+                HandlerOutcome::retry_after(SHORT)
+            }
+
+            #[subscriber(RedisStream::claiming("hold.long", MIN_IDLE).group("workers").block(BLOCK)$(.$step())?)]
+            pub(super) async fn long(_order: &Long) -> HandlerOutcome {
+                HandlerOutcome::retry_after(LONG)
+            }
+
+            #[subscriber(RedisStream::claiming("hold.bare", MIN_IDLE).group("workers").block(BLOCK)$(.$step())?)]
+            pub(super) async fn bare(_order: &Bare) -> HandlerOutcome {
+                HandlerOutcome::retry_after(SHORT)
+            }
+
+            #[subscriber(RedisStream::reclaim("hold.again", MIN_IDLE).group("workers").block(BLOCK)$(.$step())?)]
+            pub(super) async fn again(
+                _order: &Short,
+                ctx: &mut Context<'_>,
+                Out(audit): Out<impl Publisher, Audit>,
+            ) -> HandlerOutcome {
+                let seen = Seen { count: count(ctx) };
+                let _ = audit.message(&seen).publish().await;
+                HandlerOutcome::retry()
+            }
+
+            #[subscriber(RedisStream::reclaim("hold.later", MIN_IDLE).group("workers").block(BLOCK)$(.$step())?)]
+            pub(super) async fn later(
+                _order: &Long,
+                ctx: &mut Context<'_>,
+                Out(audit): Out<impl Publisher, Audit>,
+            ) -> HandlerOutcome {
+                let seen = Seen { count: count(ctx) };
+                let _ = audit.message(&seen).publish().await;
+                HandlerOutcome::retry_after(SHORT)
+            }
+
+            #[subscriber(RedisStream::reclaim("hold.bare.again", MIN_IDLE).group("workers").block(BLOCK)$(.$step())?)]
+            pub(super) async fn bare_again(_order: &Bare) -> HandlerOutcome {
+                HandlerOutcome::retry()
+            }
+
+            pub(super) fn app(url: &str) -> impl App<State = ()> {
+                RustStream::new(AppInfo::new("hold", "0.1.0")).with_broker(RedisBroker::standalone(url), |b| {
+                    b.include(short)
+                        .max_attempts(nonzero!(3u32))
+                        .dead_letter("hold.short.dead")
+                        .include(long)
+                        .max_attempts(nonzero!(3u32))
+                        .dead_letter("hold.long.dead")
+                        .include(bare.envelope(NoOp))
+                        .max_attempts(nonzero!(3u32))
+                })
+            }
+
+            /// The same subscriptions in pipelined windows, one of each mode atomic.
+            pub(super) fn windowed_app(url: &str) -> impl App<State = ()> {
+                RustStream::new(AppInfo::new("hold", "0.1.0")).with_broker(RedisBroker::standalone(url), |b| {
+                    b.include(short.pipeline())
+                        .max_attempts(nonzero!(3u32))
+                        .dead_letter("hold.short.dead")
+                        .include(long.pipeline().atomic())
+                        .max_attempts(nonzero!(3u32))
+                        .dead_letter("hold.long.dead")
+                        .include(bare.envelope(NoOp))
+                        .max_attempts(nonzero!(3u32))
+                })
+            }
+
+            pub(super) fn windowed_reclaim_app(url: &str) -> impl App<State = ()> {
+                RustStream::new(AppInfo::new("hold", "0.1.0")).with_broker(RedisBroker::standalone(url), |b| {
+                    b.include(seed)
+                        .include(again.pipeline())
+                        .out(Audit, Publish)
+                        .max_attempts(nonzero!(3u32))
+                        .dead_letter("hold.again.dead")
+                        .include(later.pipeline().atomic())
+                        .out(Audit, Publish)
+                        .max_attempts(nonzero!(3u32))
+                        .dead_letter("hold.later.dead")
+                        .include(bare_again.envelope(NoOp))
+                        .max_attempts(nonzero!(3u32))
+                })
+            }
+
+            /// Apart from the claiming ones, for a server older than `XREADGROUP CLAIM`.
+            pub(super) fn reclaim_app(url: &str) -> impl App<State = ()> {
+                RustStream::new(AppInfo::new("hold", "0.1.0")).with_broker(RedisBroker::standalone(url), |b| {
+                    b.include(seed)
+                        .include(again)
+                        .out(Audit, Publish)
+                        .max_attempts(nonzero!(3u32))
+                        .dead_letter("hold.again.dead")
+                        .include(later)
+                        .out(Audit, Publish)
+                        .max_attempts(nonzero!(3u32))
+                        .dead_letter("hold.later.dead")
+                        .include(bare_again.envelope(NoOp))
+                        .max_attempts(nonzero!(3u32))
+                })
+            }
+
+            #[subscriber(RedisStream::claiming("hold.replayed", MIN_IDLE).group("workers").block(BLOCK)$(.$step())?)]
+            pub(super) async fn replayed(
+                order: &Replayed,
+                ctx: &mut Context<'_, StreamContext, Replays>,
+            ) -> HandlerOutcome {
+                if order.rewind {
+                    return ctx.state().rewind(ctx.context(keys::SeekHandle)).await;
+                }
+                match ctx.state().run() {
+                    0 => HandlerOutcome::retry_after(LONG),
+                    1 => HandlerOutcome::retry_after(SHORT),
+                    _ => HandlerOutcome::ack(),
+                }
+            }
+
+            #[subscriber(RedisStream::claiming("hold.overdue", WIDE).group("workers").block(BLOCK)$(.$step())?)]
+            pub(super) async fn overdue(order: &Overdue, ctx: &mut Context<'_, StreamContext, Replays>) -> HandlerOutcome {
+                if order.rewind {
+                    if !ctx.state().rewound() {
+                        // Moved as another instance moves it, which leaves what this subscription's own
+                        // reads hold as it is.
+                        let pool = ctx.context(keys::FredPool);
+                        let _: () = pool
+                            .xgroup_setid("hold.overdue", "workers", "0")
+                            .await
+                            .expect("moved back");
+                    }
+                    return HandlerOutcome::ack();
+                }
+                match ctx.state().run() {
+                    0 => HandlerOutcome::retry_after(PAST_WIDE),
+                    1 => {
+                        // The handler's own work.
+                        tokio::time::sleep(REPLAY_WORK).await;
+                        HandlerOutcome::ack()
+                    }
+                    _ => HandlerOutcome::ack(),
+                }
+            }
+
+            pub(super) fn replayed_app(url: &str) -> impl App<State = Replays> {
+                RustStream::new(AppInfo::new("hold", "0.1.0"))
+                    .on_startup(|()| async { Ok::<_, Infallible>(Replays::default()) })
+                    .with_broker(RedisBroker::standalone(url), |b| b.include(replayed))
+            }
+
+            pub(super) fn overdue_app(url: &str) -> impl App<State = Replays> {
+                RustStream::new(AppInfo::new("hold", "0.1.0"))
+                    .on_startup(|()| async { Ok::<_, Infallible>(Replays::default()) })
+                    .with_broker(RedisBroker::standalone(url), |b| {
+                        b.include(overdue).workers(Workers::pool(nonzero!(2usize)))
+                    })
+            }
+        }
+    };
+}
+
+holding!(commands);
+holding!(verify_owner, verify_owner);
+
+use commands::{
+    app, bare, bare_again, overdue_app, reclaim_app, replayed_app, windowed_app,
+    windowed_reclaim_app,
+};
 
 macro_rules! arrives_after {
     ($tb:ident, $name:literal, $delay:ident, $calls:expr) => {
@@ -326,7 +403,7 @@ struct Old {
 }
 
 /// The delay queue a subscription of the released version names.
-fn delay_queue(key: &str) -> DelayedRetry {
+pub(crate) fn delay_queue(key: &str) -> DelayedRetry {
     DelayedRetry::DurableZset {
         key: key.to_owned(),
         ttl: None,
@@ -534,8 +611,8 @@ async fn clear_keys(url: &str, names: &[&str]) -> Result<(), Box<dyn Error>> {
 }
 
 /// Past `min_idle` by little, so a replay can start before the last renewal of the old hold.
-const WIDE: Duration = Duration::from_secs(6);
-const PAST_WIDE: Duration = Duration::from_millis(6500);
+pub(crate) const WIDE: Duration = Duration::from_secs(6);
+pub(crate) const PAST_WIDE: Duration = Duration::from_millis(6500);
 /// When the group is moved back under `WIDE`, and how long the replay then works: past the old
 /// due time, and within `min_idle` of its own start.
 const REWIND_AT: Duration = Duration::from_millis(1500);
@@ -579,60 +656,6 @@ impl Replays {
     }
 }
 
-#[subscriber(RedisStream::claiming("hold.replayed", MIN_IDLE).group("workers").block(BLOCK))]
-async fn replayed(
-    order: &Replayed,
-    ctx: &mut Context<'_, StreamContext, Replays>,
-) -> HandlerOutcome {
-    if order.rewind {
-        return ctx.state().rewind(ctx.context(keys::SeekHandle)).await;
-    }
-    match ctx.state().run() {
-        0 => HandlerOutcome::retry_after(LONG),
-        1 => HandlerOutcome::retry_after(SHORT),
-        _ => HandlerOutcome::ack(),
-    }
-}
-
-#[subscriber(RedisStream::claiming("hold.overdue", WIDE).group("workers").block(BLOCK))]
-async fn overdue(order: &Overdue, ctx: &mut Context<'_, StreamContext, Replays>) -> HandlerOutcome {
-    if order.rewind {
-        if !ctx.state().rewound() {
-            // Moved as another instance moves it, which leaves what this subscription's own
-            // reads hold as it is.
-            let pool = ctx.context(keys::FredPool);
-            let _: () = pool
-                .xgroup_setid("hold.overdue", "workers", "0")
-                .await
-                .expect("moved back");
-        }
-        return HandlerOutcome::ack();
-    }
-    match ctx.state().run() {
-        0 => HandlerOutcome::retry_after(PAST_WIDE),
-        1 => {
-            // The handler's own work.
-            tokio::time::sleep(REPLAY_WORK).await;
-            HandlerOutcome::ack()
-        }
-        _ => HandlerOutcome::ack(),
-    }
-}
-
-fn replayed_app(url: &str) -> impl App<State = Replays> {
-    RustStream::new(AppInfo::new("hold", "0.1.0"))
-        .on_startup(|()| async { Ok::<_, Infallible>(Replays::default()) })
-        .with_broker(RedisBroker::standalone(url), |b| b.include(replayed))
-}
-
-fn overdue_app(url: &str) -> impl App<State = Replays> {
-    RustStream::new(AppInfo::new("hold", "0.1.0"))
-        .on_startup(|()| async { Ok::<_, Infallible>(Replays::default()) })
-        .with_broker(RedisBroker::standalone(url), |b| {
-            b.include(overdue).workers(Workers::pool(nonzero!(2usize)))
-        })
-}
-
 /// The group is moved back over a held entry. Its replay asks for a delay of its own, and that is
 /// the one it gets.
 async fn a_replayed_entry_waits_its_own_delay(tb: TestApp<Replays>) -> Result<(), Box<dyn Error>> {
@@ -668,8 +691,21 @@ async fn a_seek_back_ends_the_hold_in_process() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_seek_back_with_verify_owner_ends_the_hold_in_process() -> Result<(), Box<dyn Error>> {
+    let tb = TestApp::start(verify_owner::replayed_app("redis://localhost:6379")).await?;
+    a_replayed_entry_waits_its_own_delay(tb).await
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_seek_back_leaves_no_old_due_time_in_process() -> Result<(), Box<dyn Error>> {
     let tb = TestApp::start(overdue_app("redis://localhost:6379")).await?;
+    a_replayed_entry_is_not_claimed_at_the_old_due_time(tb).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seek_back_with_verify_owner_leaves_no_old_due_time_in_process()
+-> Result<(), Box<dyn Error>> {
+    let tb = TestApp::start(verify_owner::overdue_app("redis://localhost:6379")).await?;
     a_replayed_entry_is_not_claimed_at_the_old_due_time(tb).await
 }
 
@@ -680,6 +716,9 @@ async fn live_a_seek_back_ends_the_hold() -> Result<(), Box<dyn Error>> {
     };
     clear_keys(&url, &["replayed"]).await?;
     let tb = TestApp::start_live(replayed_app(&url)).await?;
+    a_replayed_entry_waits_its_own_delay(tb).await?;
+    clear_keys(&url, &["replayed"]).await?;
+    let tb = TestApp::start_live(verify_owner::replayed_app(&url)).await?;
     a_replayed_entry_waits_its_own_delay(tb).await
 }
 
@@ -690,6 +729,9 @@ async fn live_a_seek_back_leaves_no_old_due_time() -> Result<(), Box<dyn Error>>
     };
     clear_keys(&url, &["overdue"]).await?;
     let tb = TestApp::start_live(overdue_app(&url)).await?;
+    a_replayed_entry_is_not_claimed_at_the_old_due_time(tb).await?;
+    clear_keys(&url, &["overdue"]).await?;
+    let tb = TestApp::start_live(verify_owner::overdue_app(&url)).await?;
     a_replayed_entry_is_not_claimed_at_the_old_due_time(tb).await
 }
 
@@ -700,8 +742,20 @@ async fn claiming_in_process() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn claiming_with_verify_owner_in_process() -> Result<(), Box<dyn Error>> {
+    let tb = TestApp::start(verify_owner::app("redis://localhost:6379")).await?;
+    a_claiming_retry_waits_the_delay_and_reaches_its_dead_letter(tb).await
+}
+
+#[tokio::test(start_paused = true)]
 async fn reclaim_in_process() -> Result<(), Box<dyn Error>> {
     let tb = TestApp::start(reclaim_app("redis://localhost:6379")).await?;
+    a_reclaim_retry_makes_no_copy(tb).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn reclaim_with_verify_owner_in_process() -> Result<(), Box<dyn Error>> {
+    let tb = TestApp::start(verify_owner::reclaim_app("redis://localhost:6379")).await?;
     a_reclaim_retry_makes_no_copy(tb).await
 }
 
@@ -716,6 +770,12 @@ async fn claiming_live() -> Result<(), Box<dyn Error>> {
     // The windowed forms read the same keys, so they follow here.
     clear_keys(&url, &["short", "long", "bare"]).await?;
     let tb = TestApp::start_live(windowed_app(&url)).await?;
+    a_claiming_retry_waits_the_delay_and_reaches_its_dead_letter(tb).await?;
+    clear_keys(&url, &["short", "long", "bare"]).await?;
+    let tb = TestApp::start_live(verify_owner::app(&url)).await?;
+    a_claiming_retry_waits_the_delay_and_reaches_its_dead_letter(tb).await?;
+    clear_keys(&url, &["short", "long", "bare"]).await?;
+    let tb = TestApp::start_live(verify_owner::windowed_app(&url)).await?;
     a_claiming_retry_waits_the_delay_and_reaches_its_dead_letter(tb).await
 }
 
@@ -729,7 +789,13 @@ async fn reclaim_live() -> Result<(), Box<dyn Error>> {
     a_reclaim_retry_makes_no_copy(TestApp::start_live(reclaim_app(&url)).await?).await?;
     // The windowed forms read the same keys, so they follow here.
     clear_keys(&url, &["seed", "again", "later", "bare.again"]).await?;
-    a_reclaim_retry_makes_no_copy(TestApp::start_live(windowed_reclaim_app(&url)).await?).await
+    a_reclaim_retry_makes_no_copy(TestApp::start_live(windowed_reclaim_app(&url)).await?).await?;
+    clear_keys(&url, &["seed", "again", "later", "bare.again"]).await?;
+    a_reclaim_retry_makes_no_copy(TestApp::start_live(verify_owner::reclaim_app(&url)).await?)
+        .await?;
+    clear_keys(&url, &["seed", "again", "later", "bare.again"]).await?;
+    let tb = TestApp::start_live(verify_owner::windowed_reclaim_app(&url)).await?;
+    a_reclaim_retry_makes_no_copy(tb).await
 }
 
 fn bare_dead_app(url: &str) -> impl App<State = ()> {
@@ -810,18 +876,18 @@ async fn live_no_op_loses_the_dead_letter() -> Result<(), Box<dyn Error>> {
     a_reclaim_dead_letter_of_no_op_is_lost(tb).await
 }
 
-async fn connect(url: &str) -> Result<ConnectedRedisBroker, Box<dyn Error>> {
+pub(crate) async fn connect(url: &str) -> Result<ConnectedRedisBroker, Box<dyn Error>> {
     Ok(RedisBroker::standalone(url).connect().await?)
 }
 
 /// A claiming subscription on `key`, with `count` entries published to it.
-fn claiming(key: &str, min_idle: Duration) -> RedisStream {
+pub(crate) fn claiming(key: &str, min_idle: Duration) -> RedisStream {
     RedisStream::claiming(key, min_idle)
         .group("workers")
         .consumer("same")
 }
 
-async fn publish(
+pub(crate) async fn publish(
     broker: &ConnectedRedisBroker,
     key: &'static str,
     count: usize,
@@ -836,7 +902,7 @@ async fn publish(
 }
 
 /// The group's pending entries of `key`: consumer, idle milliseconds, delivery count.
-async fn pending(
+pub(crate) async fn pending(
     broker: &ConnectedRedisBroker,
     key: &str,
 ) -> Result<Vec<(String, String, u64, u64)>, Box<dyn Error>> {
@@ -939,135 +1005,7 @@ async fn live_an_idle_claiming_read_without_a_limit_asks_once() -> Result<(), Bo
     Ok(())
 }
 
-/// An instance whose renewal is held up on the way does not take back what another has claimed,
-/// though both read as the same consumer. The other's claim is what a crash looks like too: one
-/// delivery more, and only one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_a_late_renewal_takes_nothing_back() -> Result<(), Box<dyn Error>> {
-    let Some(url) = live::url("REDIS_84_TEST_URL") else {
-        return Ok(());
-    };
-    let key = "hold.live.late";
-    let direct = connect(&url).await?;
-    let _: i64 = direct.pool_handle()?.del(key).await?;
-    let proxy = Proxy::start(&url).await;
-    let hung = connect(&proxy.url()).await?;
-    let mut slow = hung.subscribe(claiming(key, MIN_IDLE)).await?;
-    publish(&direct, key, 1).await?;
-    let held = Box::pin(slow.stream()).next().await.expect("delivery")?;
-    held.nack_after(LONG * 4).await?;
-
-    proxy.stall(true);
-    let mut other = direct.subscribe(claiming(key, MIN_IDLE)).await?;
-    let taken = timeout(LONG, Box::pin(other.stream()).next())
-        .await?
-        .expect("claimed")?;
-    assert_eq!(taken.redelivery_count(), Some(2), "one crash, one delivery");
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    proxy.stall(false);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let rows = pending(&direct, key).await?;
-    assert_eq!(rows[0].3, 2, "{rows:?}");
-    assert!(
-        rows[0].2 >= 1400,
-        "a late renewal reset the idle time: {rows:?}"
-    );
-    taken.ack().await?;
-    hung.shutdown().await?;
-    direct.shutdown().await?;
-    Ok(())
-}
-
-/// The group is moved back while the last renewal of a held entry is on its way, and the renewal
-/// reaches the server after the new delivery did. The new delivery's idle time is its own.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_a_renewal_in_flight_leaves_the_new_delivery_its_idle_time()
--> Result<(), Box<dyn Error>> {
-    let Some(url) = live::url("REDIS_84_TEST_URL") else {
-        return Ok(());
-    };
-    let key = "hold.live.flight";
-    let direct = connect(&url).await?;
-    let _: i64 = direct.pool_handle()?.del(key).await?;
-    let proxy = Proxy::start(&url).await;
-    let broker = connect(&proxy.url()).await?;
-    let mut subscriber = broker.subscribe(claiming(key, WIDE).block(BLOCK)).await?;
-    publish(&direct, key, 1).await?;
-    let mut stream = Box::pin(subscriber.stream());
-    let first = stream.next().await.expect("delivery")?;
-    first.nack_after(PAST_WIDE).await?;
-    let before = proxy.scripts();
-    proxy.stall_scripts(true);
-    let (came, sent) = tokio::join!(timeout(LONG, stream.next()), async {
-        // The first round is due a third of `min_idle` after the retry, and waits that long for
-        // its answer.
-        tokio::time::sleep(WIDE / 3 + SLACK / 2).await;
-        let sent = proxy.scripts() - before;
-        let _: () = direct
-            .pool_handle()
-            .expect("pool")
-            .xgroup_setid(key, "workers", "0")
-            .await
-            .expect("moved back");
-        tokio::time::sleep(SLACK).await;
-        proxy.stall_scripts(false);
-        sent
-    });
-    let second = came?.expect("redelivery")?;
-    assert_eq!(sent, 1, "a renewal was on its way");
-    tokio::time::sleep(SLACK).await;
-    let rows = pending(&direct, key).await?;
-    assert_eq!(rows[0].3, 1, "{rows:?}");
-    assert!(
-        rows[0].2 < 1000,
-        "the idle time is the held delivery's: {rows:?}"
-    );
-    second.ack().await?;
-    broker.shutdown().await?;
-    direct.shutdown().await?;
-    Ok(())
-}
-
-/// A thousand held entries cost two commands per third of `min_idle`, stay at their count, and a
-/// shutdown waits for none of them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_many_held_entries_share_their_renewals() -> Result<(), Box<dyn Error>> {
-    let Some(url) = live::url("REDIS_84_TEST_URL") else {
-        return Ok(());
-    };
-    let key = "hold.live.many";
-    let min_idle = Duration::from_millis(1500);
-    let proxy = Proxy::start(&url).await;
-    let broker = connect(&proxy.url()).await?;
-    let _: i64 = broker.pool_handle()?.del(key).await?;
-    let mut subscriber = broker.subscribe(claiming(key, min_idle)).await?;
-    publish(&broker, key, 1000).await?;
-    let mut stream = Box::pin(subscriber.stream());
-    for _ in 0..1000 {
-        let message = timeout(LONG, stream.next()).await?.expect("delivery")?;
-        message.nack_after(Duration::from_secs(60)).await?;
-    }
-    let before = proxy.scripts();
-    tokio::time::sleep(min_idle * 2).await;
-    let commands = proxy.scripts() - before;
-    eprintln!("{commands} commands for 1000 held entries in six periods of renewal");
-    assert!((10..=14).contains(&commands), "{commands}");
-    let rows = pending(&broker, key).await?;
-    assert!(
-        rows.iter().all(|row| row.3 == 1 && row.2 < 1500),
-        "{rows:?}"
-    );
-
-    let stopping = Instant::now();
-    drop(stream);
-    drop(subscriber);
-    broker.shutdown().await?;
-    assert!(stopping.elapsed() < Duration::from_secs(1));
-    Ok(())
-}
-
-fn warnings(log: &Log, text: &str) -> usize {
+pub(crate) fn warnings(log: &Log, text: &str) -> usize {
     log.lines()
         .iter()
         .filter(|line| line.starts_with("WARN") && line.contains(text))
@@ -1075,7 +1013,7 @@ fn warnings(log: &Log, text: &str) -> usize {
 }
 
 /// Publishes one entry to `key` and hands back its delivery.
-async fn first_of<S, M>(
+pub(crate) async fn first_of<S, M>(
     broker: &ConnectedRedisBroker,
     key: &'static str,
     stream: &mut S,
@@ -1087,222 +1025,42 @@ where
     Ok(timeout(LONG, stream.next()).await?.expect("delivery")?)
 }
 
-fn reclaiming(key: &str) -> RedisStream {
+pub(crate) fn reclaiming(key: &str) -> RedisStream {
     RedisStream::reclaim(key, MIN_IDLE)
         .group("workers")
         .block(BLOCK)
 }
 
 /// An entry read by a consumer that is gone, which is what a `reclaim` subscription delivers.
-async fn abandon(admin: &ConnectedRedisBroker, key: &str) {
+pub(crate) async fn abandon(admin: &ConnectedRedisBroker, key: &str) {
     let pool = admin.pool_handle().expect("pool");
     let _: HandlerOutcome = leave_pending(pool.clone(), key).await;
 }
 
 /// The stream's length and how many of its entries are pending.
-async fn kept(admin: &ConnectedRedisBroker, key: &str) -> (u64, usize) {
+pub(crate) async fn kept(admin: &ConnectedRedisBroker, key: &str) -> (u64, usize) {
     let pool = admin.pool_handle().expect("pool");
     let length = pool.xlen(key).await.expect("xlen");
     let pending = pending(admin, key).await.expect("xpending").len();
     (length, pending)
 }
 
-/// A user who may not run the renewal retries as the released version does: `reclaim` by a copy,
-/// `claiming` by leaving the entry to `min_idle`. The start says which right is missing.
-#[tokio::test]
-async fn live_a_user_without_the_rights_to_hold_retries_by_the_released_way()
--> Result<(), Box<dyn Error>> {
-    let (Some(url), Some(newer)) = (live::url("REDIS_TEST_URL"), live::url("REDIS_84_TEST_URL"))
-    else {
-        return Ok(());
-    };
-    for (user, rules, named) in [
-        ("hold-no-scripts", &["-@scripting"][..], "'eval'"),
-        ("hold-load-only", &["-eval", "-evalsha"], "'eval'"),
-        ("hold-no-load", &["-script|load"], "'script|load'"),
-        ("hold-no-evalsha", &["-evalsha"], "EVALSHA"),
-        ("hold-no-xclaim", &["-xclaim"], "XCLAIM"),
-    ] {
-        let log = Log::default();
-        let _capture = log.capture();
-        with_user(&url, user, rules, async |broker, admin| {
-            let key = "hold.live.released";
-            let _: i64 = admin
-                .pool_handle()
-                .expect("pool")
-                .del(key)
-                .await
-                .expect("del");
-            let mut subscriber = broker.subscribe(reclaiming(key)).await.expect("subscribe");
-            assert_eq!(warnings(&log, named), 1, "{user}: {:?}", log.lines());
-            abandon(admin, key).await;
-            let mut stream = Box::pin(subscriber.stream());
-            let first = timeout(LONG, stream.next()).await.expect("in time");
-            let first = first.expect("delivery").expect("entry");
-            assert!(!first.supports_nack_after(), "{user}");
-            first.nack(true).await.expect("retry");
-            // A copy, and the original acknowledged.
-            assert_eq!(kept(admin, key).await, (2, 0), "{user}");
-        })
-        .await?;
-
-        with_user(&newer, user, rules, async |broker, admin| {
-            let key = "hold.live.released.claiming";
-            let _: i64 = admin
-                .pool_handle()
-                .expect("pool")
-                .del(key)
-                .await
-                .expect("del");
-            let def = claiming(key, MIN_IDLE).block(BLOCK);
-            let mut subscriber = broker.subscribe(def).await.expect("subscribe");
-            let mut stream = Box::pin(subscriber.stream());
-            let first = first_of(&broker, key, &mut stream).await.expect("first");
-            let asked = Instant::now();
-            first.nack_after(SHORT).await.expect("left pending");
-            let again = timeout(LONG, stream.next()).await.expect("in time");
-            let again = again.expect("delivery").expect("entry");
-            // The delay rounds up to `min_idle`.
-            assert!(
-                asked.elapsed() > SHORT + SLACK,
-                "{user}: {:?}",
-                asked.elapsed()
-            );
-            assert_eq!(again.redelivery_count(), Some(2));
-            again.ack().await.expect("ack");
-        })
-        .await?;
-    }
-    Ok(())
-}
-
-/// The delay queue keeps working for a user who cannot hold.
-#[tokio::test]
-async fn live_a_user_without_scripts_keeps_the_delay_queue() -> Result<(), Box<dyn Error>> {
-    let Some(url) = live::url("REDIS_TEST_URL") else {
-        return Ok(());
-    };
-    with_user(
-        &url,
-        "hold-queue",
-        &["-@scripting"],
-        async |broker, admin| {
-            let (key, queue) = ("hold.live.queue", "hold.live.queue.delayed");
-            let pool = admin.pool_handle().expect("pool");
-            let _: i64 = pool.del(vec![key, queue]).await.expect("del");
-            let def = reclaiming(key).delayed_retry(delay_queue(queue));
-            let mut subscriber = broker.subscribe(def).await.expect("subscribe");
-            let mut stream = Box::pin(subscriber.stream());
-            abandon(admin, key).await;
-            let first = timeout(LONG, stream.next()).await.expect("in time");
-            let first = first.expect("delivery").expect("entry");
-            first.nack_after(SHORT).await.expect("scheduled");
-            let queued: i64 = pool.zcard(queue).await.expect("zcard");
-            assert_eq!(queued, 1);
-        },
-    )
-    .await
-}
-
-/// A right taken away while the service runs, which is also where a server that cannot be asked
-/// refuses first: the subscription goes over to the released behaviour and says so once.
-#[tokio::test]
-async fn live_a_refused_renewal_switches_to_the_released_way() -> Result<(), Box<dyn Error>> {
-    let Some(url) = live::url("REDIS_TEST_URL") else {
-        return Ok(());
-    };
-    let log = Log::default();
-    let _capture = log.capture();
-    with_user(&url, "hold-revoked", &[], async |broker, admin| {
-        let key = "hold.live.revoked";
-        let _: i64 = admin
-            .pool_handle()
-            .expect("pool")
-            .del(key)
-            .await
-            .expect("del");
-        let mut subscriber = broker.subscribe(reclaiming(key)).await.expect("subscribe");
-        let mut stream = Box::pin(subscriber.stream());
-        abandon(admin, key).await;
-        abandon(admin, key).await;
-        let mut held = Vec::new();
-        for _ in 0..2 {
-            let next = timeout(LONG, stream.next()).await.expect("in time");
-            held.push(next.expect("delivery").expect("entry"));
-        }
-        acl(admin, &["SETUSER", "hold-revoked", "-@scripting"])
-            .await
-            .expect("revoke");
-        let second = held.pop().expect("two");
-        let first = held.pop().expect("two");
-        // The delayed retry that finds out has no queue to go to: the entry stays pending.
-        assert!(first.supports_nack_after());
-        first.nack_after(LONG).await.expect("left pending");
-        // The retry after it is the released one: a copy.
-        assert!(!second.supports_nack_after());
-        second.nack(true).await.expect("retry");
-        assert_eq!(kept(admin, key).await, (3, 1));
-        assert_eq!(warnings(&log, "no longer holds"), 1, "{:?}", log.lines());
-    })
-    .await
-}
-
-/// The slot of the stream moves to a node that never had the script while an entry is held: the
-/// renewals follow it, and the entry comes back once, when it is due, at the right count. The move
-/// is made at once: a half-moved slot refuses every command of the crate's, renewals included, so
-/// one that stays so longer than `min_idle` leaves an entry to be claimed early.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_a_held_entry_follows_its_slot() {
-    let Some(url) = live::url("REDIS_CLUSTER_TEST_URL") else {
-        return;
-    };
-    let tag = "{hold-moves}";
-    Box::pin(moving(&url.clone(), tag, |slot| async move {
-        let key = format!("{tag}orders");
-        let hash = ClusterHash::Custom(slot.slot);
-        let broker = Broker::connect(RedisBroker::cluster([url]))
-            .await
-            .expect("connect");
-        let pool = broker.pool_handle().expect("pool");
-        let _: i64 = pool.del(&key).await.expect("del");
-        let mut subscriber = broker.subscribe(reclaiming(&key)).await.expect("subscribe");
-        let _: String = pool
-            .xadd(&key, false, None::<()>, "*", ("_payload", "{}"))
-            .await
-            .expect("add");
-        let read = CustomCommand::new_static("XREADGROUP", hash, false);
-        let args = vec!["GROUP", "workers", "gone", "STREAMS", &key, ">"];
-        let _: Value = pool.custom(read, args).await.expect("read");
-        let mut stream = pin!(subscriber.stream());
-        let first = timeout(LONG, stream.next()).await.expect("in time");
-        let first = first.expect("delivery").expect("entry");
-
-        let held_for = LONG + MIN_IDLE;
-        let asked = Instant::now();
-        first.nack_after(held_for).await.expect("held");
-        let new_node = &slot.masters[slot.target].client;
-        let _: Value = command(new_node, &["SCRIPT", "FLUSH"]).await;
-        slot.begin(slot.source, slot.target).await;
-        slot.finish(slot.source, slot.target).await;
-
-        let again = timeout(held_for * 2, stream.next()).await.expect("in time");
-        let again = again.expect("delivery").expect("entry");
-        let waited = asked.elapsed();
-        assert!(waited + SLACK > held_for, "{waited:?}");
-        assert!(waited < held_for + SLACK * 2, "{waited:?}");
-        assert_eq!(again.redelivery_count(), Some(3));
-        again.ack().await.expect("ack");
-        broker.shutdown().await.expect("shutdown");
-    }))
-    .await;
-}
-
 /// One step of the clock past several renewals, with more held entries than one command carries:
 /// the renewals and the server's idle timers fall due together, and nothing comes early.
 #[tokio::test(start_paused = true)]
 async fn one_jump_past_several_renewals_brings_nothing_early() -> Result<(), Box<dyn Error>> {
+    a_jump_past_several_renewals(TestApp::start(app("redis://localhost:6379")).await?).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_jump_past_several_renewals_with_verify_owner_brings_nothing_early()
+-> Result<(), Box<dyn Error>> {
+    let tb = TestApp::start(verify_owner::app("redis://localhost:6379")).await?;
+    a_jump_past_several_renewals(tb).await
+}
+
+async fn a_jump_past_several_renewals(tb: TestApp<()>) -> Result<(), Box<dyn Error>> {
     const HELD: usize = 1100;
-    let tb = TestApp::start(app("redis://localhost:6379")).await?;
     let redis = tb.broker::<RedisBroker>();
     for id in 0..HELD {
         redis.message(&Long { id: id as u64 }).publish().await?;
@@ -1424,55 +1182,6 @@ async fn live_a_block_past_the_clock_still_wakes_for_a_held_entry() -> Result<()
     again.ack().await?;
     drop(stream);
     drop(subscriber);
-    broker.shutdown().await?;
-    Ok(())
-}
-
-/// The server counts a delay from when the renewal reached it, so on a slow link an entry falls
-/// due later than by the service's clock. A `reclaim` reads it then, not a whole `block` later.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_a_renewal_late_on_its_way_costs_no_block() -> Result<(), Box<dyn Error>> {
-    const LATE: Duration = Duration::from_millis(200);
-    let Some(url) = live::url("REDIS_TEST_URL") else {
-        return Ok(());
-    };
-    let key = "hold.live.late.renewal";
-    let proxy = Proxy::start(&url).await;
-    let broker = connect(&proxy.url()).await?;
-    // Within `min_idle` the first command sets the due time, past it the last renewal does.
-    for delay in [SHORT, MIN_IDLE + SHORT] {
-        let _: i64 = broker.pool_handle()?.del(key).await?;
-        // The pause between two scans is longer than the test waits.
-        let source = RedisStream::reclaim(key, MIN_IDLE)
-            .group("workers")
-            .block(LONG * 10);
-        let mut subscriber = broker.subscribe(source).await?;
-        abandon(&broker, key).await;
-        tokio::time::sleep(MIN_IDLE + SLACK).await;
-        let mut stream = Box::pin(subscriber.stream());
-        let first = timeout(LONG, stream.next()).await?.expect("delivery")?;
-        let asked = Instant::now();
-        let stalling = async {
-            while asked.elapsed() < delay {
-                proxy.stall_scripts(true);
-                tokio::time::sleep(LATE).await;
-                proxy.stall_scripts(false);
-                tokio::time::sleep(LATE / 4).await;
-            }
-        };
-        let retried = async {
-            tokio::time::sleep(LATE / 4).await;
-            first.nack_after(delay).await?;
-            Ok::<_, Box<dyn Error>>(timeout(LONG, stream.next()).await?.expect("redelivery")?)
-        };
-        let (again, ()) = tokio::join!(retried, stalling);
-        let again = again.map_err(|err| format!("a delay of {delay:?}: {err}"))?;
-        let waited = asked.elapsed();
-        assert!(waited >= delay, "came back after {waited:?}");
-        again.ack().await?;
-        drop(stream);
-        drop(subscriber);
-    }
     broker.shutdown().await?;
     Ok(())
 }

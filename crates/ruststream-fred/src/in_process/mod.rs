@@ -35,7 +35,7 @@ pub(crate) use glob::matches as glob_matches;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -110,6 +110,8 @@ pub(crate) struct Server {
     epoch_ms: u64,
     started: Instant,
     closed: AtomicBool,
+    /// How many renewals of held entries are between their two round trips.
+    holding: AtomicUsize,
     /// The address a Pub/Sub message reports it came from.
     address: ServerAddress,
     next_reader: AtomicU64,
@@ -180,6 +182,7 @@ pub(crate) async fn connect(
         epoch_ms: system_ms(),
         started: Instant::now(),
         closed: AtomicBool::new(false),
+        holding: AtomicUsize::new(0),
         address,
         next_reader: AtomicU64::new(0),
         runtime: Handle::current(),
@@ -457,6 +460,13 @@ impl Server {
         self.changed.notify_waiters();
     }
 
+    /// Keeps the readers that claim waiting until the guard is dropped, for a renewal between its
+    /// two round trips.
+    pub(crate) fn hold_reads(self: &Arc<Self>) -> HoldingReads {
+        self.holding.fetch_add(1, Ordering::AcqRel);
+        HoldingReads(Arc::clone(self))
+    }
+
     /// Waits until a read of `reader` would find something, or the server closed.
     pub(crate) async fn readable(&self, reader: ReaderId) {
         loop {
@@ -527,6 +537,17 @@ impl Server {
     }
 }
 
+/// Ends one [`Server::hold_reads`].
+pub(crate) struct HoldingReads(Arc<Server>);
+
+impl Drop for HoldingReads {
+    fn drop(&mut self) {
+        if self.0.holding.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.changed.notify_waiters();
+        }
+    }
+}
+
 impl State {
     /// Whether a read of `reader` finds something now.
     fn readable(&self, server: &Server, reader: ReaderId) -> bool {
@@ -540,6 +561,9 @@ impl State {
                 delay,
                 ..
             }) => {
+                if claim.is_some() && server.holding.load(Ordering::Acquire) > 0 {
+                    return false;
+                }
                 let due = |links: &HashMap<Bytes, Link>, zset: &Option<Bytes>| {
                     zset.as_ref()
                         .and_then(|zset| links.get(zset))
@@ -570,10 +594,7 @@ impl State {
                     || self.keys.list(key, now).is_err()
                     || self.keys.list_len(key, now) > 0
             }
-            Some(Reader::Channel { .. }) | None => {
-                let _ = server;
-                false
-            }
+            Some(Reader::Channel { .. }) | None => false,
         }
     }
 

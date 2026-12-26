@@ -1,5 +1,5 @@
 ---
-sidebar_position: 5
+sidebar_position: 6
 title: out_retry
 description: "Each descriptor names where a retry copy goes; a pattern names none, so its registration names the channel with out_retry."
 ---

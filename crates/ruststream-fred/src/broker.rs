@@ -60,7 +60,7 @@ use ruststream::codec::MsgpackCodec;
 
 use crate::{
     error::RedisError,
-    hold::Hold,
+    hold::{Hold, Spec},
     list::{ListWire, RedisList, RedisListPublish, RedisListPublisher, RedisListSubscriber},
     pipeline::{Owner, Rounds},
     publisher::{RedisDefaultPublisher, RedisPublish, RedisPublisher},
@@ -1233,6 +1233,15 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let connection = self.core.connection()?;
         let pool = connection.pool();
         let group = def.group_or_err()?.to_owned();
+        // Why at the start and not by type: the three constructors return one public type, so a
+        // compile-time refusal would take another type parameter and break it.
+        if def.verifies_owner() && matches!(def.mode(), ReadMode::Fresh) {
+            return Err(RedisError::InvalidOptions(format!(
+                "stream subscription on `{}` reads new entries only and holds none: verify_owner() \
+                 takes claiming() or reclaim()",
+                def.key()
+            )));
+        }
         let consumer = def.consumer_or_auto();
         if let ReadMode::Claiming { .. } = def.mode() {
             require_claim_support(self.core.server_version(pool).as_ref(), def.key())?;
@@ -1251,11 +1260,11 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
                 &connection,
                 def.key(),
                 def.mode(),
-                &group,
-                &consumer,
+                def.verifies_owner(),
+                (&group, &consumer),
                 &reader,
             )
-            .await;
+            .await?;
         // The queue is still swept: it may hold copies an earlier version left there.
         if hold.is_some() && delay.is_some() {
             warn!(
@@ -1283,18 +1292,23 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
     }
 
     /// The held entries of a subscription that claims. `None` on one that only reads new entries,
-    /// and where the user may not run the renewal: its retries then work without a hold.
+    /// and where the user may not renew one: its retries then work without a hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RedisError::InvalidOptions`] when `verify_owner` is asked and the server
+    /// does not let this user do it.
     async fn hold(
         &self,
         connection: &Arc<Connection>,
         key: &str,
         mode: ReadMode,
-        group: &str,
-        consumer: &str,
+        verify_owner: bool,
+        (group, consumer): (&str, &str),
         reader: &ReadConnection,
-    ) -> Option<Arc<Hold>> {
+    ) -> Result<Option<Arc<Hold>>, RedisError> {
         let (min_idle, blocks) = match mode {
-            ReadMode::Fresh => return None,
+            ReadMode::Fresh => return Ok(None),
             ReadMode::Reclaim { min_idle } => (min_idle, false),
             ReadMode::Claiming { min_idle } => (min_idle, true),
         };
@@ -1302,26 +1316,36 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         #[cfg(feature = "testing")]
         let blocks = blocks && self.core.loopback().server().is_none();
         let blocked = blocks.then(|| reader.client().clone());
-        Hold::load(
-            Arc::clone(connection),
+        let loaded = Hold::load(Spec {
+            connection: Arc::clone(connection),
             key,
             group,
             consumer,
             min_idle,
+            verify_owner,
             blocked,
-            self.runtime().clone(),
-        )
-        .await
-        .inspect_err(|missing| {
-            warn!(
-                subscription = key,
-                group,
-                %missing,
-                cost = crate::hold::UNHELD,
-                "a retry on this subscription holds nothing"
-            );
+            runtime: self.runtime().clone(),
+            loopback: self.core.loopback().clone(),
         })
-        .ok()
+        .await;
+        match loaded {
+            Ok(hold) => Ok(Some(hold)),
+            // Asked for by name, so there is no quieter way to fall back to.
+            Err(missing) if verify_owner => Err(RedisError::InvalidOptions(format!(
+                "stream subscription on `{key}` cannot verify_owner(): {missing}; without \
+                 verify_owner() XPENDING and XCLAIM are enough"
+            ))),
+            Err(missing) => {
+                warn!(
+                    subscription = key,
+                    group,
+                    %missing,
+                    cost = crate::hold::UNHELD,
+                    "a retry on this subscription holds nothing"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Registers a stream subscription with the in-process server, and records it for the

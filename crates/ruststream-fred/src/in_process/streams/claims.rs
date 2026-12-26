@@ -309,7 +309,7 @@ mod tests {
     use fred::types::{Builder, ClusterHash, CustomCommand, Value};
     use tokio::time::{Instant, sleep};
 
-    use crate::hold::RENEW_SCRIPT;
+    use crate::hold::renewal::RENEW_SCRIPT;
     use crate::in_process::{Server, connect};
 
     const GROUP: &str = "g";

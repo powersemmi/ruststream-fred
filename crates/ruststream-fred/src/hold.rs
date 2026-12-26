@@ -1,19 +1,17 @@
 //! Holding a pending entry of a claiming subscription until its retry is due.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Debug, Formatter};
 use std::mem::replace;
 use std::pin::pin;
-use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use fred::clients::Client;
 use fred::error::Error as FredError;
-use fred::interfaces::{ClientInterface, ClientLike};
-use fred::types::config::Options;
-use fred::types::{ClientUnblockFlag, ClusterHash, CustomCommand};
+use fred::interfaces::ClientInterface;
+use fred::types::ClientUnblockFlag;
 use fred::util::redis_keyslot;
 use futures::future::{Either, join_all, select};
 use ruststream::AckError;
@@ -22,48 +20,13 @@ use tokio::sync::{Mutex as RoundLock, Notify};
 use tokio::time::{Instant, sleep};
 use tracing::warn;
 
-use crate::connection::{Connection, pick};
+use crate::connection::Connection;
 use crate::error::RedisError;
-use crate::redirect;
+use crate::loopback::Loopback;
 
-/// Renews the idle time of the entries that are still the consumer's.
-///
-/// `KEYS[1]` is the stream. `ARGV` is the group, the consumer, then for each entry its id, the
-/// delivery count the read reported and the idle time to set in milliseconds. The answer lists the
-/// ids still held.
-///
-/// The delivery count is the guard: every claim of an entry raises it, so a count that moved means
-/// another read took the entry, this consumer's own included. `JUSTID` leaves the count as it is,
-/// which makes a repeat of the script safe.
-/// A read of new entries after a move of the group starts the count over instead; the reader takes
-/// what it delivers out of the set ([`Hold::delivered`]).
-pub(crate) const RENEW_SCRIPT: &str = r"
-local held = {}
-for i = 3, #ARGV, 3 do
-  local id = ARGV[i]
-  local p = redis.call('XPENDING', KEYS[1], ARGV[1], id, id, 1)[1]
-  if p and p[2] == ARGV[2] and p[4] == tonumber(ARGV[i + 1]) then
-    if redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, id, 'IDLE', ARGV[i + 2], 'JUSTID')[1] then
-      held[#held + 1] = id
-    end
-  end
-end
-return held
-";
+pub(crate) mod renewal;
 
-/// Names the first command of a renewal the user may not run, or nothing.
-///
-/// `KEYS[1]` is the stream, `ARGV` the group and the consumer. `redis.acl_check_cmd` runs none of
-/// them, so the probe touches nothing, and running it through `EVAL` proves that right. A server
-/// that cannot be asked (older than 7.0) answers nothing, and its first refused renewal tells.
-pub(crate) const PROBE_SCRIPT: &str = r"
-local may = redis.acl_check_cmd
-if not may then return '' end
-if not may('EVALSHA', '0', 1, KEYS[1]) then return 'EVALSHA' end
-if not may('XPENDING', KEYS[1], ARGV[1], '-', '+', 1) then return 'XPENDING' end
-if not may('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, '0-0') then return 'XCLAIM' end
-return ''
-";
+use renewal::{Answer, Answers, Renewal, Way};
 
 /// What a subscription that cannot hold loses, for the warning.
 pub(crate) const UNHELD: &str = "the delay rounds up to min_idle on a claiming subscription, and \
@@ -85,14 +48,15 @@ pub(crate) fn refused_for_rights(err: &FredError) -> bool {
 
 /// What the first command of a settlement found.
 enum Claim {
-    Ours,
+    /// Renewed, with the idle time that was sent.
+    Ours(Duration),
     /// Another read took the entry, or it was deleted.
     Gone,
     /// The server no longer runs the renewal for this user.
     Refused,
 }
 
-/// How many entries one renewal command carries.
+/// How many entries one renewal carries: one script, or one of each command per entry.
 const PER_COMMAND: usize = 500;
 
 /// How long after its due time, by this process's clock, a read looks for an entry: the server
@@ -117,8 +81,14 @@ pub(crate) struct Hold {
     group: Arc<str>,
     consumer: String,
     min_idle: Duration,
-    sha: String,
+    way: Way,
     slot: u16,
+    /// The in-process server, whose readers a renewal by commands holds back.
+    #[cfg_attr(
+        not(feature = "testing"),
+        allow(dead_code, reason = "read under `testing` only")
+    )]
+    loopback: Loopback,
     /// The broker's runtime, where the renewals run: the one that subscribes may stop earlier.
     runtime: Handle,
     /// The client a blocked read is on; `None` where the reader does not block on the server.
@@ -175,12 +145,6 @@ pub(crate) fn due_after(delay: Duration) -> Instant {
     now.checked_add(delay).unwrap_or_else(|| now + FAR)
 }
 
-struct Renewal {
-    id: String,
-    count: u64,
-    idle: Duration,
-}
-
 /// Ends the renewals when the subscription is dropped: what is held comes back after `min_idle`.
 pub(crate) struct HoldGuard(pub(crate) Arc<Hold>);
 
@@ -201,49 +165,50 @@ impl Drop for Reading<'_> {
     }
 }
 
+/// What a subscription's hold is made of.
+pub(crate) struct Spec<'a> {
+    pub(crate) connection: Arc<Connection>,
+    pub(crate) key: &'a str,
+    pub(crate) group: &'a str,
+    pub(crate) consumer: &'a str,
+    pub(crate) min_idle: Duration,
+    /// Whether the renewals are made by the script.
+    pub(crate) verify_owner: bool,
+    /// The client a blocked read is on; `None` where the reader does not block on the server.
+    pub(crate) blocked: Option<Client>,
+    pub(crate) runtime: Handle,
+    pub(crate) loopback: Loopback,
+}
+
 impl Hold {
-    /// Asks for the rights of a renewal and loads its script on the node that serves `key`.
+    /// Asks, on the node that serves the stream, for what its renewals need.
     ///
     /// # Errors
     ///
     /// Why the subscription cannot hold: the command the user may not run, or the server's
     /// refusal.
-    pub(crate) async fn load(
-        connection: Arc<Connection>,
-        key: &str,
-        group: &str,
-        consumer: &str,
-        min_idle: Duration,
-        blocked: Option<Client>,
-        runtime: Handle,
-    ) -> Result<Arc<Self>, String> {
-        let slot = redis_keyslot(key.as_bytes());
-        let missing: String = redirect::once(|| {
-            let command = CustomCommand::new_static("EVAL", ClusterHash::Custom(slot), false);
-            let args = vec![PROBE_SCRIPT, "1", key, group, consumer];
-            pick(connection.pool()).custom(command, args)
-        })
-        .await
-        .map_err(|err| err.details().to_owned())?;
-        if !missing.is_empty() {
-            return Err(format!("no right to run {missing}"));
-        }
-        let sha: String = redirect::once(|| {
-            let command = CustomCommand::new_static("SCRIPT", ClusterHash::Custom(slot), false);
-            pick(connection.pool()).custom(command, vec!["LOAD", RENEW_SCRIPT])
-        })
-        .await
-        .map_err(|err: FredError| err.details().to_owned())?;
-        Ok(Arc::new(Self {
-            connection,
-            key: key.into(),
-            group: group.into(),
-            consumer: consumer.to_owned(),
-            min_idle,
-            sha,
+    pub(crate) async fn load(spec: Spec<'_>) -> Result<Arc<Self>, String> {
+        let slot = redis_keyslot(spec.key.as_bytes());
+        let way = Way::start(
+            &spec.connection,
             slot,
-            runtime,
-            blocked,
+            spec.key,
+            spec.group,
+            spec.consumer,
+            spec.verify_owner,
+        )
+        .await?;
+        Ok(Arc::new(Self {
+            connection: spec.connection,
+            key: spec.key.into(),
+            group: spec.group.into(),
+            consumer: spec.consumer.to_owned(),
+            min_idle: spec.min_idle,
+            way,
+            slot,
+            loopback: spec.loopback,
+            runtime: spec.runtime,
+            blocked: spec.blocked,
             state: Mutex::default(),
             closing: Notify::new(),
             due: Notify::new(),
@@ -276,14 +241,16 @@ impl Hold {
     /// new delivery, and after a move of the group Redis counts it from one again, which the
     /// renewal cannot tell from the delivery it held.
     pub(crate) async fn delivered<'a>(&self, ids: impl Iterator<Item = &'a str>) {
-        let taken = self.state().take(ids);
+        let mut taken = self.state().take(ids);
         if taken.is_empty() || self.round.try_lock().is_ok() {
             return;
         }
         // A round in flight may reach the server after the read did, and set the idle time of the
         // new delivery to the old one's. Once it has answered, that time starts over.
         drop(self.round.lock().await);
-        if let Err(error) = self.renew(&taken).await {
+        // Boxed, as in `settle`: a read does not carry the renewal's future.
+        let answers = Box::pin(self.renew(&mut taken, Instant::now(), None)).await;
+        if let Some(error) = answers.error {
             warn!(
                 subscription = &*self.key,
                 group = &*self.group,
@@ -302,7 +269,7 @@ impl Hold {
         count: u64,
     ) -> Result<bool, AckError> {
         match self.settle(id, count, self.min_idle).await? {
-            Claim::Ours => self.readable_at(Instant::now()),
+            Claim::Ours(_) => self.readable_at(Instant::now()),
             Claim::Gone => {}
             Claim::Refused => return Ok(false),
         }
@@ -321,15 +288,15 @@ impl Hold {
         // A delay within `min_idle` is one command: the entry falls due by itself.
         let idle = self.min_idle.saturating_sub(delay);
         match self.settle(id, count, idle).await? {
-            Claim::Ours => self.keep(id.to_owned(), count, due, delay),
+            Claim::Ours(sent) => self.keep(id.to_owned(), count, due, delay, sent),
             Claim::Gone => {}
             Claim::Refused => return Ok(false),
         }
         Ok(true)
     }
 
-    /// Makes the retries a window owes, up to [`PER_COMMAND`] in one command, and says how many
-    /// commands that took. A refused renewal leaves the entries pending.
+    /// Makes the retries a window owes, [`PER_COMMAND`] to a renewal, and says how many
+    /// renewals that took. A refused renewal leaves the entries pending.
     ///
     /// # Errors
     ///
@@ -343,7 +310,7 @@ impl Hold {
         while !retries.is_empty() {
             let rest = retries.split_off(retries.len().min(PER_COMMAND));
             let now = Instant::now();
-            let renewals: Vec<Renewal> = retries
+            let mut renewals: Vec<Renewal> = retries
                 .iter()
                 .map(|retry| Renewal {
                     id: retry.id.clone(),
@@ -355,42 +322,54 @@ impl Hold {
                 })
                 .collect();
             commands += 1;
-            match self.renew(&renewals).await {
-                Ok(held) => self.retried(retries, held, now),
-                Err(err) if refused_for_rights(&err) => {
+            let answers = self.renew(&mut renewals, now, None).await;
+            self.retried(retries, &renewals, &answers.each, now);
+            match answers.error {
+                Some(err) if refused_for_rights(&err) => {
                     self.give_up(&err);
                     break;
                 }
-                Err(err) => failed = failed.and(Err(err)),
+                Some(err) => failed = failed.and(Err(err)),
+                None => {}
             }
             retries = rest;
         }
         (commands, failed)
     }
 
-    /// What follows one command of [`retry_all`](Self::retry_all), sent at `sent`.
-    fn retried(self: &Arc<Self>, retries: Vec<Retry>, held: Vec<String>, sent: Instant) {
-        let held: HashSet<String> = held.into_iter().collect();
-        for retry in retries {
-            if !held.contains(&retry.id) {
-                self.lost(&retry.id);
-                continue;
-            }
-            match retry.due {
-                Some(due) => {
-                    let left = due.saturating_duration_since(sent);
-                    self.keep(retry.id, retry.count, due, left);
+    /// What follows one renewal of [`retry_all`](Self::retry_all), computed at `at`.
+    fn retried(
+        self: &Arc<Self>,
+        retries: Vec<Retry>,
+        renewals: &[Renewal],
+        answers: &[Answer],
+        at: Instant,
+    ) {
+        for ((retry, renewal), answer) in retries.into_iter().zip(renewals).zip(answers) {
+            match (answer, retry.due) {
+                (Answer::Held, Some(due)) => {
+                    let left = due.saturating_duration_since(at);
+                    self.keep(retry.id, retry.count, due, left, renewal.idle);
                 }
-                None => self.readable_at(Instant::now()),
+                (Answer::Held, None) => self.readable_at(Instant::now()),
+                (Answer::Gone, _) => self.lost(&retry.id),
+                (Answer::Failed, _) => {}
             }
         }
     }
 
-    /// Takes over an entry whose first command, sent `delay` before it is due, was just answered:
-    /// one due later than `min_idle` is renewed until then.
-    fn keep(self: &Arc<Self>, id: String, count: u64, due: Instant, delay: Duration) {
+    /// Takes over an entry whose first renewal, computed `delay` before it is due and setting the
+    /// idle time `sent`, was just answered: one due later than `min_idle` is renewed until then.
+    fn keep(
+        self: &Arc<Self>,
+        id: String,
+        count: u64,
+        due: Instant,
+        delay: Duration,
+        sent: Duration,
+    ) {
         // The server counts what is left from when the command reached it, at the latest now.
-        let mut readable = due_after(delay);
+        let mut readable = due_after(self.min_idle.saturating_sub(sent));
         if delay > self.min_idle {
             readable = due;
             let mut state = self.state();
@@ -406,26 +385,31 @@ impl Hold {
         self.readable_at(readable + MARGIN);
     }
 
-    /// The first command of a settlement.
+    /// The first renewal of a settlement.
     async fn settle(&self, id: &str, count: u64, idle: Duration) -> Result<Claim, AckError> {
-        let renewal = Renewal {
+        let mut renewal = [Renewal {
             id: id.to_owned(),
             count,
             idle,
-        };
-        let held = match self.renew(slice::from_ref(&renewal)).await {
-            Ok(held) => held,
-            Err(err) if refused_for_rights(&err) => {
+        }];
+        // Boxed, so that a delivery that is acknowledged does not carry the renewal's future.
+        let answers = Box::pin(self.renew(&mut renewal, Instant::now(), None)).await;
+        match answers {
+            Answers {
+                error: Some(err), ..
+            } if refused_for_rights(&err) => {
                 self.give_up(&err);
-                return Ok(Claim::Refused);
+                Ok(Claim::Refused)
             }
-            Err(err) => return Err(AckError::Broker(Box::new(RedisError::stream(err)))),
-        };
-        if held.is_empty() {
-            self.lost(id);
-            return Ok(Claim::Gone);
+            Answers {
+                error: Some(err), ..
+            } => Err(AckError::Broker(Box::new(RedisError::stream(err)))),
+            Answers { each, .. } if each.contains(&Answer::Gone) => {
+                self.lost(id);
+                Ok(Claim::Gone)
+            }
+            Answers { .. } => Ok(Claim::Ours(renewal[0].idle)),
         }
-        Ok(Claim::Ours)
     }
 
     #[cold]
@@ -436,39 +420,6 @@ impl Hold {
             entry = id,
             "a held entry is no longer this consumer's: another read took it, or it was deleted"
         );
-    }
-
-    /// The ids of `renewals` that were still this consumer's and are renewed.
-    async fn renew(&self, renewals: &[Renewal]) -> Result<Vec<String>, FredError> {
-        let mut args = vec![
-            "1".to_owned(),
-            self.key.to_string(),
-            self.group.to_string(),
-            self.consumer.clone(),
-        ];
-        for renewal in renewals {
-            args.push(renewal.id.clone());
-            args.push(renewal.count.to_string());
-            args.push(renewal.idle.as_millis().to_string());
-        }
-        let options = Options {
-            timeout: Some(self.period()),
-            ..Options::default()
-        };
-        let client = pick(self.connection.pool()).with_options(&options);
-        let send = |name: &'static str, script: &str| {
-            let mut all = vec![script.to_owned()];
-            all.extend_from_slice(&args);
-            let command = CustomCommand::new_static(name, ClusterHash::Custom(self.slot), false);
-            client.custom::<Vec<String>, String>(command, all)
-        };
-        match redirect::once(|| send("EVALSHA", &self.sha)).await {
-            // The node that serves the key now never had the script; `EVAL` leaves it there.
-            Err(err) if err.details().starts_with("NOSCRIPT") => {
-                redirect::once(|| send("EVAL", RENEW_SCRIPT)).await
-            }
-            other => other,
-        }
     }
 
     fn period(&self) -> Duration {
@@ -485,7 +436,7 @@ impl Hold {
             .await;
             next = Instant::now() + self.period();
             let in_flight = self.round.lock().await;
-            let round = {
+            let mut round = {
                 let mut state = self.state();
                 if state.closed || self.connection.is_closed() {
                     state.renewing = false;
@@ -496,20 +447,15 @@ impl Hold {
             // The commands of a round leave together, before anything else runs: in process, a
             // clock moved past several periods makes the server's idle timers fall due with this
             // round, and a read between two commands would claim entries that are not due yet.
-            let chunks = || round.chunks(PER_COMMAND);
-            let answers = join_all(chunks().map(|renewals| self.renew(renewals))).await;
-            for (renewals, answer) in chunks().zip(answers) {
-                match answer {
-                    Ok(held) => self.renewed(renewals, held),
-                    Err(error) if refused_for_rights(&error) => self.give_up(&error),
-                    Err(error) => warn!(
-                        subscription = &*self.key,
-                        group = &*self.group,
-                        entries = renewals.len(),
-                        %error,
-                        "renewing held entries failed; they are tried again"
-                    ),
-                }
+            // One period for the whole round, so that a failed one still leaves a whole one before
+            // `min_idle`.
+            let at = Instant::now();
+            let until = at + self.period();
+            let chunks = round.chunks_mut(PER_COMMAND);
+            let answers =
+                join_all(chunks.map(|renewals| self.renew(renewals, at, Some(until)))).await;
+            for (renewals, answers) in round.chunks(PER_COMMAND).zip(answers) {
+                self.renewed(renewals, answers);
             }
             drop(in_flight);
             if self.idle() {
@@ -525,14 +471,24 @@ impl Hold {
         !state.renewing
     }
 
-    /// Drops from the set what one command finished with: the entries that are no longer the
-    /// consumer's, and those that now fall due by themselves.
-    fn renewed(&self, renewals: &[Renewal], held: Vec<String>) {
-        let held: HashSet<String> = held.into_iter().collect();
+    /// Drops from the set what one renewal of a round finished with: the entries that are no
+    /// longer the consumer's, and those that now fall due by themselves.
+    fn renewed(&self, renewals: &[Renewal], answers: Answers) {
+        match answers.error {
+            Some(error) if refused_for_rights(&error) => return self.give_up(&error),
+            Some(error) => warn!(
+                subscription = &*self.key,
+                group = &*self.group,
+                entries = answers.each.iter().filter(|answer| **answer == Answer::Failed).count(),
+                %error,
+                "renewing held entries failed; they are tried again"
+            ),
+            None => {}
+        }
         let now = Instant::now();
         let mut late = false;
         let mut state = self.state();
-        for renewal in renewals {
+        for (renewal, answer) in renewals.iter().zip(answers.each) {
             // A later delivery of the same entry may be held by now, at a higher count.
             let Some(entry) = state
                 .held
@@ -542,18 +498,22 @@ impl Hold {
             else {
                 continue;
             };
-            if !held.contains(&renewal.id) {
-                state.held.remove(&renewal.id);
-                self.lost(&renewal.id);
-            } else if !renewal.idle.is_zero() {
-                state.held.remove(&renewal.id);
-                // The server counts what is left from when the renewal reached it, at the latest
-                // now: past the due time of a renewal long on its way.
-                let readable = now + self.min_idle.saturating_sub(renewal.idle);
-                if readable > entry.due + MARGIN {
-                    state.visible.insert(readable + MARGIN);
-                    late = true;
+            match answer {
+                Answer::Gone => {
+                    state.held.remove(&renewal.id);
+                    self.lost(&renewal.id);
                 }
+                Answer::Held if !renewal.idle.is_zero() => {
+                    state.held.remove(&renewal.id);
+                    // The server counts what is left from when the renewal reached it, at the
+                    // latest now: past the due time of a renewal long on its way.
+                    let readable = now + self.min_idle.saturating_sub(renewal.idle);
+                    if readable > entry.due + MARGIN {
+                        state.visible.insert(readable + MARGIN);
+                        late = true;
+                    }
+                }
+                Answer::Held | Answer::Failed => {}
             }
         }
         drop(state);
