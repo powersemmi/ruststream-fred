@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{mem, ptr};
 
 use fred::clients::Client;
 use fred::error::{Error as FredError, ErrorKind};
@@ -94,6 +95,17 @@ pub(super) struct Answers {
     pub(super) each: Vec<Answer>,
     /// Set whenever an entry [`Failed`](Answer::Failed).
     pub(super) error: Option<FredError>,
+    /// Whether an error of the latest attempt keeps the repeat on the client that got it.
+    keep: bool,
+}
+
+impl Answers {
+    /// Notes an entry's error. `error` holds the last one only, so one that keeps the client is
+    /// remembered apart.
+    fn fail(&mut self, error: FredError) {
+        self.keep |= keeps_client(&error);
+        self.error = Some(error);
+    }
 }
 
 impl Way {
@@ -194,10 +206,8 @@ impl Hold {
         let mut answers = Answers {
             each: vec![Answer::Failed; renewals.len()],
             error: None,
+            keep: false,
         };
-        // One client for the whole renewal while its connection lives. A repeat then cannot overtake
-        // a claim still on its way, which would take back an entry that fell due and was claimed in
-        // between; and after a redirect this client is the one that has the new slot map.
         let mut client = pick(self.connection.pool());
         for attempt in 0..ATTEMPTS {
             let open: Vec<usize> = (0..renewals.len())
@@ -208,8 +218,19 @@ impl Hold {
             if open.is_empty() || (attempt > 0 && deadline <= now) {
                 break;
             }
-            if !client.is_connected() {
-                client = pick(self.connection.pool());
+            // After a timeout a claim may still be on its way, and a repeat on another connection
+            // would overtake it and take back an entry that fell due and was claimed in between;
+            // after a redirect this client is the one that has the new slot map. Any other error
+            // leaves nothing queued here, and a connection that broke under the claim may still
+            // report itself connected.
+            if attempt > 0 {
+                let pool = self.connection.pool().clients();
+                client = repeat_on(
+                    pool,
+                    client,
+                    mem::take(&mut answers.keep),
+                    Client::is_connected,
+                );
             }
             let ours = self
                 .ask(client, renewals, &open, deadline, &mut answers)
@@ -271,7 +292,7 @@ impl Hold {
                     }
                     _ => answers.each[entry] = Answer::Gone,
                 },
-                Err(err) => answers.error = Some(err),
+                Err(err) => answers.fail(err),
             }
         }
         ours
@@ -315,7 +336,7 @@ impl Hold {
                     answers.each[entry] = Answer::Held;
                     renewals[entry].idle = aimed(renewals[entry].idle);
                 }
-                Err(err) => answers.error = Some(err),
+                Err(err) => answers.fail(err),
             }
         }
     }
@@ -399,12 +420,98 @@ impl Hold {
                 Answers {
                     each: each.collect(),
                     error: None,
+                    keep: false,
                 }
             }
             Err(err) => Answers {
                 each: vec![Answer::Failed; renewals.len()],
                 error: Some(err),
+                keep: false,
             },
+        }
+    }
+}
+
+/// Whether `err` keeps the repeat on the client that got it.
+fn keeps_client(err: &FredError) -> bool {
+    *err.kind() == ErrorKind::Timeout || redirect::refused(err)
+}
+
+/// The client of the attempt that follows one on `failed`: `failed` itself where it is kept and
+/// still connected, else the next connected one of the pool, and `failed` when there is no other.
+///
+/// Not `Pool::next_connected`, which may answer `failed` again.
+fn repeat_on<'pool, C>(
+    pool: &'pool [C],
+    failed: &'pool C,
+    keep: bool,
+    connected: impl Fn(&C) -> bool,
+) -> &'pool C {
+    if keep && connected(failed) {
+        return failed;
+    }
+    let after = pool
+        .iter()
+        .position(|client| ptr::eq(client, failed))
+        .map_or(0, |at| at + 1);
+    pool.iter()
+        .cycle()
+        .skip(after)
+        .take(pool.len())
+        .find(|&client| !ptr::eq(client, failed) && connected(client))
+        .unwrap_or(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Which of the pool `[0, 1, 2]` the repeat goes to after one on `failed`.
+    fn after(failed: usize, keep: bool, connected: [bool; 3]) -> usize {
+        let pool = [0, 1, 2];
+        *repeat_on(&pool, &pool[failed], keep, |&client| connected[client])
+    }
+
+    #[test]
+    fn the_repeat_leaves_the_client_for_another_connected_one() {
+        assert_eq!(after(0, false, [true, true, true]), 1);
+        assert_eq!(after(1, false, [true, true, true]), 2);
+        assert_eq!(after(2, false, [true, true, true]), 0);
+        assert_eq!(after(0, false, [true, false, true]), 2);
+    }
+
+    #[test]
+    fn with_no_other_client_connected_the_repeat_stays() {
+        assert_eq!(after(1, false, [false, true, false]), 1);
+        assert_eq!(after(1, false, [false, false, false]), 1);
+        let pool = [0];
+        assert_eq!(*repeat_on(&pool, &pool[0], false, |_| true), 0);
+    }
+
+    #[test]
+    fn a_kept_client_is_left_only_once_it_is_disconnected() {
+        assert_eq!(after(1, true, [true, true, true]), 1);
+        assert_eq!(after(1, true, [true, false, true]), 2);
+    }
+
+    #[test]
+    fn a_timeout_and_a_redirect_keep_the_client() {
+        let timeout = FredError::new(ErrorKind::Timeout, "Request timed out.");
+        let redirect = FredError::new(ErrorKind::Routing, "Too many redirections.");
+        assert!(keeps_client(&timeout));
+        assert!(keeps_client(&redirect));
+    }
+
+    #[test]
+    fn any_other_error_lets_the_client_go() {
+        for (kind, details) in [
+            (ErrorKind::IO, "Connection closed."),
+            (ErrorKind::Unknown, "Failed to route command."),
+            (ErrorKind::Routing, "Failed to route command."),
+            (ErrorKind::Unknown, "ERR unknown command"),
+        ] {
+            let error = FredError::new(kind, details);
+            assert!(!keeps_client(&error), "{error:?}");
         }
     }
 }

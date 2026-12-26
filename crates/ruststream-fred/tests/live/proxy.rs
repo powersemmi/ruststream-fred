@@ -34,6 +34,8 @@ struct Links {
     held_replies: watch::Sender<Option<&'static str>>,
     /// The command whose next reply is the last thing its connection carries, if any.
     last_reply: Mutex<Option<&'static str>>,
+    /// The command whose next request ends its connection instead of passing, if any.
+    last_request: Mutex<Option<&'static str>>,
 }
 
 /// A command held back on one connection only.
@@ -116,17 +118,18 @@ fn names(last: &Request, command: &str) -> bool {
 
 /// What a direction notes or waits for besides the stalls.
 enum Direction {
-    Requests(Request, Commands),
+    Requests(Request, Commands, Arc<Links>),
     Replies(Request, watch::Receiver<Option<&'static str>>, Arc<Links>),
 }
 
 impl Direction {
-    /// Notes a request, holding a held command, or holds a reply to a held command.
+    /// Notes a request, holding a held command, or holds a reply to a held command. `false` ends
+    /// the connection with `chunk` not forwarded.
     async fn pass(&mut self, chunk: &[u8]) -> bool {
         match self {
-            Self::Requests(last, commands) => {
+            Self::Requests(last, commands, links) => {
                 chunk.clone_into(&mut last.lock().expect("last request"));
-                commands.pass(chunk).await
+                commands.pass(chunk).await && !links.cuts(last)
             }
             Self::Replies(last, held, _) => held
                 .wait_for(|held| held.is_none_or(|command| !names(last, command)))
@@ -150,6 +153,22 @@ impl Direction {
             links.refusing.store(true, Ordering::SeqCst);
         }
         ends
+    }
+}
+
+impl Links {
+    /// Whether `request` is the one to end its connection on; new ones are then refused.
+    fn cuts(&self, request: &Request) -> bool {
+        let cuts = self
+            .last_request
+            .lock()
+            .expect("last request command")
+            .take_if(|command| names(request, command))
+            .is_some();
+        if cuts {
+            self.refusing.store(true, Ordering::SeqCst);
+        }
+        cuts
     }
 }
 
@@ -198,7 +217,8 @@ impl Proxy {
                 };
                 let last = Request::default();
                 let held = accepted.held_replies.subscribe();
-                let requests = Direction::Requests(Arc::clone(&last), commands);
+                let requests =
+                    Direction::Requests(Arc::clone(&last), commands, Arc::clone(&accepted));
                 let replies = Direction::Replies(Arc::clone(&last), held, Arc::clone(&accepted));
                 let link = tokio::spawn(async move {
                     let server = TcpStream::connect(upstream).await.expect("upstream");
@@ -269,6 +289,16 @@ impl Proxy {
     /// [`accept`](Self::accept).
     pub(crate) fn cut_after_reply(&self, command: &'static str) {
         *self.links.last_reply.lock().expect("last reply") = Some(command);
+    }
+
+    /// Closes one connection when the next `command` arrives on it, which the server never gets,
+    /// and refuses new ones until [`accept`](Self::accept).
+    pub(crate) fn cut_at_request(&self, command: &'static str) {
+        *self
+            .links
+            .last_request
+            .lock()
+            .expect("last request command") = Some(command);
     }
 
     /// Accepts new connections again.

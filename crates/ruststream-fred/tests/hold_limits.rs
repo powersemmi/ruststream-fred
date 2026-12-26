@@ -8,11 +8,12 @@
 #![cfg(feature = "testing")]
 
 use std::error::Error;
+use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use fred::interfaces::{ClientLike, StreamsInterface};
 use fred::types::{ClusterHash, CustomCommand, Value};
-use futures::StreamExt;
+use futures::{StreamExt, poll};
 use ruststream::{ConnectedBroker, IncomingMessage, Settle, Subscriber};
 use ruststream_fred::{ConnectedRedisBroker, RedisSubscriber};
 use tokio::time::{sleep, timeout};
@@ -311,9 +312,40 @@ async fn live_a_repeat_does_not_overtake_a_claim_held_up() -> Result<(), Box<dyn
     a.stop().await
 }
 
-/// The connection breaks between the two commands of a settlement, whose claim then waits for the
-/// reconnect and gives up. The repeat goes through on another connection and the entry is claimed
-/// at its delay: the claim given up on is not sent any more once its client is back.
+/// The connection breaks under the claim of a settlement, which fails at once while its client
+/// still says it is connected. The repeat goes through on another client of the pool and the entry
+/// is claimed at its delay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_a_claim_lost_with_its_connection_is_repeated_on_another() -> Result<(), Box<dyn Error>>
+{
+    let Some(url) = live::url("REDIS_84_TEST_URL") else {
+        return Ok(());
+    };
+    let key = "hold.live.lost.claim";
+    let mut a = Instance::start(Way::Commands, &url, key).await?;
+    publish(&a.direct, key, 1).await?;
+    let mut stream = Box::pin(a.subscriber.stream());
+    let message = timeout(LONG, stream.next()).await?.expect("delivery")?;
+    let id = message.id().expect("an id").to_owned();
+    let claimed_before = a.proxy.sent("XCLAIM");
+    a.proxy.cut_at_request("XCLAIM");
+    let asked = Instant::now();
+    message.nack_after(PERIOD / 2).await?;
+    assert_eq!(a.proxy.sent("XCLAIM"), claimed_before + 2, "claimed again");
+    until(async || claim_as_other(&a.direct, key, IDLE, &id).await).await;
+    let waited = asked.elapsed();
+    assert!(
+        waited + Duration::from_millis(50) >= PERIOD / 2,
+        "{waited:?}"
+    );
+    assert!(waited < PERIOD / 2 + SLACK, "{waited:?}");
+    drop(stream);
+    a.stop().await
+}
+
+/// The client has noticed the broken connection before the claim of a settlement, which then waits
+/// for the reconnect and gives up. The repeat goes through on another connection and the entry is
+/// claimed at its delay: the claim given up on is not sent any more once its client is back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_claim_given_up_on_is_not_sent_after_the_reconnect() -> Result<(), Box<dyn Error>> {
     let Some(url) = live::url("REDIS_84_TEST_URL") else {
@@ -325,9 +357,15 @@ async fn live_a_claim_given_up_on_is_not_sent_after_the_reconnect() -> Result<()
     let mut stream = Box::pin(a.subscriber.stream());
     let message = timeout(LONG, stream.next()).await?.expect("delivery")?;
     let id = message.id().expect("an id").to_owned();
-    let asked_before = a.proxy.sent("XPENDING");
+    let (asked_before, claimed_before) = (a.proxy.sent("XPENDING"), a.proxy.sent("XCLAIM"));
     a.proxy.cut_after_reply("XPENDING");
-    message.nack_after(PERIOD / 2).await?;
+    let mut settled = pin!(message.nack_after(PERIOD / 2));
+    // Sends the question and goes no further until it is polled again, so the claim is made
+    // only once the client reports the break.
+    assert!(poll!(settled.as_mut()).is_pending());
+    let pool = a.broker.pool_handle()?;
+    until(async || pool.clients().iter().any(|client| !client.is_connected())).await;
+    settled.await?;
     assert_eq!(a.proxy.sent("XPENDING"), asked_before + 2, "asked again");
     until(async || claim_as_other(&a.direct, key, IDLE, &id).await).await;
 
@@ -335,6 +373,11 @@ async fn live_a_claim_given_up_on_is_not_sent_after_the_reconnect() -> Result<()
     a.proxy.accept();
     until(async || a.proxy.accepted() > accepted).await;
     sleep(SLACK).await;
+    assert_eq!(
+        a.proxy.sent("XCLAIM"),
+        claimed_before + 1,
+        "the repeat's claim alone"
+    );
     let rows = pending(&a.direct, key).await?;
     assert_eq!(rows[0].1, "other", "{rows:?}");
     drop(stream);
