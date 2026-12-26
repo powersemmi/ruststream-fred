@@ -42,6 +42,8 @@ struct Links {
 #[derive(Clone, Copy)]
 struct Once {
     command: &'static str,
+    /// How many of them still pass before one is held.
+    passes: usize,
     taken: bool,
 }
 
@@ -87,9 +89,11 @@ impl Commands {
         let keep = COUNTED.iter().map(|name| name.len() + 1).max().unwrap_or(0);
         self.tail.drain(..self.tail.len().saturating_sub(keep));
         let first = self.stalled_once.send_if_modified(|once| match once {
-            Some(once) if !once.taken && found[counted(once.command)] > 0 => {
-                once.taken = true;
-                true
+            Some(once) if !once.taken => {
+                let found = found[counted(once.command)];
+                once.taken = found > once.passes;
+                once.passes = once.passes.saturating_sub(found);
+                once.taken
             }
             _ => false,
         });
@@ -268,9 +272,20 @@ impl Proxy {
     pub(crate) fn stall_one(&self, command: Option<&'static str>) {
         let once = command.map(|command| Once {
             command,
+            passes: 0,
             taken: false,
         });
         self.links.stalled_once.send_replace(once);
+    }
+
+    /// As [`stall_one`](Self::stall_one), once at most `passes` of the next `command`s went
+    /// through.
+    pub(crate) fn stall_one_after(&self, command: &'static str, passes: usize) {
+        self.links.stalled_once.send_replace(Some(Once {
+            command,
+            passes,
+            taken: false,
+        }));
     }
 
     /// Holds back the replies of every connection whose last request names `command`, or lets

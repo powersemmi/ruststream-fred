@@ -63,6 +63,9 @@ return ''
 /// How many times a renewal by commands asks and then claims.
 const ATTEMPTS: usize = 2;
 
+/// The error of a command that was not sent, because its deadline had passed.
+const NO_TIME_LEFT: &str = "no time is left to renew the held entries";
+
 /// How a subscription renews the entries it holds.
 pub(super) enum Way {
     /// `XPENDING`, then an `XCLAIM` guarded by the idle time the server reported.
@@ -363,10 +366,7 @@ impl Hold {
     ) -> Vec<Result<Value, FredError>> {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            let late = FredError::new(
-                ErrorKind::Timeout,
-                "no time is left to renew the held entries",
-            );
+            let late = FredError::new(ErrorKind::Timeout, NO_TIME_LEFT);
             return commands.map(|_| Err(late.clone())).collect();
         }
         let options = Options {
@@ -438,9 +438,10 @@ impl Hold {
     }
 }
 
-/// Whether `err`, a claim's, keeps the repeat on the client that got it.
+/// Whether `err`, a claim's, keeps the repeat on the client that got it. A claim that was not sent
+/// is not on its way.
 fn claim_keeps_client(err: &FredError) -> bool {
-    *err.kind() == ErrorKind::Timeout || redirect::refused(err)
+    (*err.kind() == ErrorKind::Timeout && err.details() != NO_TIME_LEFT) || redirect::refused(err)
 }
 
 /// The client of the attempt that follows one on `failed`: `failed` itself where it is kept and
@@ -515,6 +516,7 @@ mod tests {
             (ErrorKind::Unknown, "Failed to route command."),
             (ErrorKind::Routing, "Failed to route command."),
             (ErrorKind::Unknown, "ERR unknown command"),
+            (ErrorKind::Timeout, NO_TIME_LEFT),
         ] {
             let error = FredError::new(kind, details);
             assert!(!claim_keeps_client(&error), "{error:?}");
