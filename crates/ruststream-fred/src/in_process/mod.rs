@@ -138,8 +138,6 @@ pub(crate) struct State {
     renewal_loaded: bool,
     /// Per list, how many of its elements are counted in flight.
     list_owed: HashMap<Bytes, usize>,
-    /// Per stream, the delayed entries a sweep took off their queue and is about to add back.
-    readd_holds: HashMap<Bytes, usize>,
     /// The delay queues and recovery sets a subscription sweeps, by key.
     links: HashMap<Bytes, Link>,
     /// Every write to a name, for the harness's `published`.
@@ -858,14 +856,9 @@ impl State {
             return;
         };
         link.due.remove(member);
+        // Both sweeps write the entry back before they remove its member.
         if link.held.remove(member) {
-            match link.kind {
-                // The sweep removes the member first and adds the entry back after: the count
-                // waits for that `XADD`.
-                LinkKind::Delay => *self.readd_holds.entry(link.target.clone()).or_default() += 1,
-                // The recovery sweep pushed the entry back before it removed the member.
-                LinkKind::Recovery(_) => server.released(1),
-            }
+            server.released(1);
         }
     }
 
@@ -879,16 +872,6 @@ impl State {
         let released = std::mem::take(&mut link.held).len();
         if released > 0 {
             server.released(released);
-        }
-    }
-
-    /// Releases the count of a delayed entry its sweep just added back to `key`.
-    fn added_back(&mut self, server: &Server, key: &Bytes) {
-        if let Some(held) = self.readd_holds.get_mut(key)
-            && *held > 0
-        {
-            *held -= 1;
-            server.released(1);
         }
     }
 }

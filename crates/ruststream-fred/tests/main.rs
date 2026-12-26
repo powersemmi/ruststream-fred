@@ -44,5 +44,6 @@ mod retry_declaration;
 mod routes;
 mod secrets;
 mod seek_race;
+mod sweeps;
 mod testing_default_group;
 mod testing_forms;

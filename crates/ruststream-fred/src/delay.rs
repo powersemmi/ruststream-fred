@@ -31,17 +31,22 @@ use fred::error::{Error, ErrorKind};
 use fred::interfaces::{KeysInterface, SortedSetsInterface, StreamsInterface};
 use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::{AckError, HeaderMap};
-use tracing::{error, warn};
+use tracing::warn;
 
 use crate::connection::pick;
 use crate::envelope::{Envelope, RustStream, SealError, unframe_own};
 use crate::error::RedisError;
+use crate::lease;
 use crate::loopback::Loopback;
 use crate::redirect;
 
 /// How many due entries one sweep pass claims and re-publishes before yielding back to the read
 /// loop. Bounds the work a single fetch does so a large backlog cannot stall fresh delivery.
 const SWEEP_BATCH: i64 = 128;
+/// How long a sweep holds a due entry while it writes it to the stream. A write takes one round
+/// trip, and this leaves room for a reconnect on the way, so a live sweeper is not overtaken. It
+/// is also how much later the entry of a sweeper that died comes back, so it stays short.
+pub(crate) const CLAIM_LEASE: Duration = Duration::from_secs(30);
 
 /// How a subscription should handle `retry_after` / `nack_after` delays.
 ///
@@ -211,15 +216,6 @@ fn decode_member(member: &[u8]) -> Option<(Bytes, HeaderMap)> {
     Some(unframe_own(body).unwrap_or_else(|| (Bytes::copy_from_slice(body), HeaderMap::new())))
 }
 
-/// The delivery id a member was salted with, for a message about that member.
-fn entry_id(member: &[u8]) -> &[u8] {
-    member
-        .get(0..4)
-        .and_then(|len| <[u8; 4]>::try_from(len).ok())
-        .and_then(|len| member.get(4..4_usize.checked_add(u32::from_be_bytes(len) as usize)?))
-        .unwrap_or_default()
-}
-
 /// The framework retry count a re-published copy carries next: the one on the delivery, plus this
 /// round.
 fn next_retry_count(headers: &HeaderMap) -> u64 {
@@ -308,51 +304,13 @@ impl DelayConfig {
         Ok(())
     }
 
-    /// Returns a claimed `member` to the queue after its write to `stream_key` failed, so a later
-    /// sweep sends it.
-    async fn put_back(&self, pool: &Pool, stream_key: &str, member: Bytes, score: f64) {
-        let client = pick(pool);
-        let add = || {
-            client.zadd::<(), _, _>(
-                self.zset_key.as_str(),
-                None,
-                None,
-                false,
-                false,
-                (score, member.clone()),
-            )
-        };
-        if let Err(error) = redirect::again(add().await, add).await {
-            error!(
-                subscription = stream_key,
-                queue = self.zset_key.as_str(),
-                entry = %String::from_utf8_lossy(entry_id(&member)),
-                %error,
-                "a delayed retry is lost: it was taken out of the queue, and neither the stream \
-                 nor the queue accepted it"
-            );
-            return;
-        }
-        // The claim may have emptied the queue, and a key created anew has no expiry.
-        if let Some(ttl) = self.ttl
-            && let Err(error) = client
-                .pexpire::<(), _>(self.zset_key.as_str(), ttl_millis(ttl), None)
-                .await
-        {
-            warn!(
-                queue = self.zset_key.as_str(),
-                %error,
-                "the delay queue has no expiry until the next retry is scheduled"
-            );
-        }
-    }
-
     /// Moves entries whose `fire_at` has passed from the delay ZSET back onto `stream_key`,
     /// written in the stream's `envelope`.
     ///
-    /// Each due member is claimed with `ZREM`: only the consumer whose `ZREM` removes it re-`XADD`s
-    /// it, so concurrent sweepers never double-publish. Bounded to [`SWEEP_BATCH`] entries per
-    /// pass.
+    /// Each due member is claimed for [`CLAIM_LEASE`] (see [`lease`]), written to the stream and
+    /// only then removed, so concurrent sweepers do not both write it and a sweep that ends half
+    /// way leaves it in the queue: it is written after the lease, a second time if the stream took
+    /// it already. Bounded to [`SWEEP_BATCH`] entries per pass.
     pub(crate) async fn sweep_due<Env: Envelope>(
         &self,
         pool: &Pool,
@@ -372,6 +330,16 @@ impl DelayConfig {
         })
         .await
         .map_err(RedisError::stream)?;
+
+        // The queue's expiry was set for the delays in it, not for the lease of a claim: a sweep
+        // that ends half way has to find the entry when the lease is over.
+        if let (Some(ttl), false) = (self.ttl, due.is_empty()) {
+            let kept = ttl_millis(ttl.saturating_add(CLAIM_LEASE));
+            let client = pick(pool);
+            redirect::once(|| client.pexpire::<(), _>(self.zset_key.as_str(), kept, None))
+                .await
+                .map_err(RedisError::stream)?;
+        }
 
         for (member, score) in due {
             let Some((payload, headers)) = decode_member(&member) else {
@@ -393,13 +361,11 @@ impl DelayConfig {
                     continue;
                 }
             };
-            let client = pick(pool);
-            let removed: i64 =
-                redirect::once(|| client.zrem(self.zset_key.as_str(), member.clone()))
-                    .await
-                    .map_err(RedisError::stream)?;
-            // Another sweeper already claimed and re-published this entry.
-            if removed != 1 {
+            let until = lease::until(self.now_ms(), CLAIM_LEASE);
+            if !lease::claim(pool, &self.zset_key, &member, score, until)
+                .await
+                .map_err(RedisError::stream)?
+            {
                 continue;
             }
             // The queue and the stream may sit on different nodes, and each client of the pool
@@ -419,9 +385,13 @@ impl DelayConfig {
             })
             .await;
             if let Err(err) = written {
-                self.put_back(pool, stream_key, member, score).await;
+                lease::release(pool, &self.zset_key, &member, score, until).await;
                 return Err(RedisError::stream(err));
             }
+            let client = pick(pool);
+            redirect::once(|| client.zrem::<(), _, _>(self.zset_key.as_str(), member.clone()))
+                .await
+                .map_err(RedisError::stream)?;
         }
         Ok(())
     }

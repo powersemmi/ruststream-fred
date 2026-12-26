@@ -271,7 +271,6 @@ impl State {
                 server.owe(1);
             }
         }
-        self.added_back(server, &key);
         Ok(id.text())
     }
 

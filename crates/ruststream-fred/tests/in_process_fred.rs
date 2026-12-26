@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fred::interfaces::{KeysInterface, ListInterface, SortedSetsInterface, StreamsInterface};
-use fred::types::Expiration;
 use fred::types::sorted_sets::Ordering as ZOrdering;
+use fred::types::{Expiration, SetOptions};
 use futures::{Stream, StreamExt};
 use ruststream::runtime::{App, AppInfo, HandlerOutcome, PublishExt, RustStream};
 use ruststream::subscriber;
@@ -1087,6 +1087,35 @@ async fn zadd_moves_a_score_only_in_the_direction_it_names() {
     );
     let score: f64 = pool.zscore("scores", "m").await.expect("zscore");
     assert!((score - 9.0).abs() < f64::EPSILON, "got {score}");
+}
+
+/// `ZADD XX INCR` moves an existing member's score on and answers the new one, and answers nothing
+/// for a member that is gone, which stays gone: the claim of a sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zadd_incr_steps_an_existing_member_alone() {
+    let broker = connected().await;
+    let pool = broker.pool_handle().expect("pool");
+    let _: i64 = pool
+        .zadd("claimed", None, None, false, false, (5.0, "m"))
+        .await
+        .expect("zadd");
+    let step = async |by: f64, member: &str| -> Option<f64> {
+        pool.zadd(
+            "claimed",
+            Some(SetOptions::XX),
+            None,
+            false,
+            true,
+            (by, member),
+        )
+        .await
+        .expect("zadd")
+    };
+    assert_eq!(step(10.0, "m").await, Some(15.0));
+    assert_eq!(step(-3.0, "m").await, Some(12.0));
+    assert_eq!(step(10.0, "gone").await, None);
+    let held: u64 = pool.zcard("claimed").await.expect("zcard");
+    assert_eq!(held, 1);
 }
 
 /// A sharded publish reaches the sharded subscriptions only. The classic side listens through a
