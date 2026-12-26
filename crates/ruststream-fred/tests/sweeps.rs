@@ -261,12 +261,16 @@ async fn a_delayed_copy_survives(
                 assert_eq!(proxy.sever(at.command()), 1, "the connection of the sweep");
                 proxy.hold_replies(None);
                 if at == At::Claim {
-                    // The command the client sends again claims nothing and takes its step back.
+                    // The command the client sends again claims nothing and lowers the score to
+                    // its lease.
                     if attempts.is_none() {
                         timeout(DUE, async {
                             tokio::select! {
                                 _ = stream.next() => panic!("the entry is still leased"),
-                                () = until(async || proxy.sent("INCR") >= 3) => {}
+                                () = until(async || {
+                                    proxy.sent("LT") >= 1
+                                        && scored(&pool, &due).await[0].1 <= epoch_ms() + 30_000.0
+                                }) => {}
                             }
                         })
                         .await?;
@@ -1293,4 +1297,90 @@ async fn live_acl_a_sweep_goes_on_without_lrange() -> Outcome {
 #[tokio::test]
 async fn live_acl_a_sweep_goes_on_without_zscan() -> Outcome {
     a_sweep_goes_on_without_a_right("sweep-no-zscan", &["-zscan"], "ZSCAN").await
+}
+
+/// A move that put the entry back on the queue and could not take it off the processing list is
+/// not made again at every read: that would add a copy each time and deliver nothing.
+#[tokio::test]
+async fn live_o1_a_half_made_move_waits_for_min_idle() -> Outcome {
+    let key = "sweeps.o1.half";
+    let Some((url, admin, [queue, _, claims])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    push(&admin, key, b"orphan").await?;
+    abandon(&admin, reliable(key)).await?;
+    let member = scored(&pool, &claims).await[0].0.clone();
+    let _: i64 = pool
+        .zadd(&claims, None, None, false, false, (1.0, member))
+        .await?;
+    with_user(&url, "sweep-no-lrem", &["-lrem"], async |broker, _| {
+        let source = reliable(key).min_idle(Duration::from_secs(30));
+        let mut consumer = broker.subscribe_list(source).await.expect("open");
+        let mut stream = Box::pin(consumer.stream());
+        let first = timeout(DUE, stream.next()).await.expect("an answer");
+        assert!(first.expect("open").is_err(), "the refusal is reported");
+        let second = timeout(DUE, stream.next()).await.expect("an answer");
+        let message = second.expect("open").expect("the copy is delivered");
+        assert_eq!(message.payload(), b"orphan");
+        assert_eq!(llen(&pool, &queue).await, 0, "one copy was made");
+    })
+    .await?;
+    admin.shutdown().await?;
+    Ok(())
+}
+
+/// Two sweepers lose the answers to their claims of an entry that has been due for an hour, and
+/// the client sends each claim again. The steps left over do not postpone the entry by that hour.
+#[tokio::test]
+async fn live_d2_resent_claims_of_two_sweeps_leave_one_lease() -> Outcome {
+    let key = "sweeps.d2.two";
+    let due = "sweeps.d2.two.due";
+    let Some((url, admin)) = admin(&[key, due]).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    let mut first = admin.subscribe(delayed(key)).await?;
+    send(&admin, key, b"retried").await?;
+    {
+        let mut stream = pin!(first.stream());
+        let message = timeout(DUE, stream.next()).await?.expect("open")?;
+        message.nack_after(Duration::from_secs(60)).await?;
+    }
+    drop(first);
+    let member = scored(&pool, due).await[0].0.clone();
+    let overdue = epoch_ms().floor() - 3_600_000.0;
+    let _: i64 = pool
+        .zadd(due, None, None, false, false, (overdue, member))
+        .await?;
+
+    let proxy = Proxy::start(&url).await;
+    let (left, right) = (through(&proxy.url()).await?, through(&proxy.url()).await?);
+    let mut left_sweep = left.subscribe(delayed(key)).await?;
+    let mut right_sweep = right.subscribe(delayed(key)).await?;
+    proxy.hold_replies(Some("INCR"));
+    let mut left_stream = Box::pin(left_sweep.stream());
+    let mut right_stream = Box::pin(right_sweep.stream());
+    tokio::select! {
+        _ = left_stream.next() => panic!("the claim is unanswered"),
+        _ = right_stream.next() => panic!("the claim is unanswered"),
+        // Both steps are in: the score is an hour past the lease.
+        () = until(async || scored(&pool, due).await[0].1 > epoch_ms() + 3_000_000.0) => {}
+    }
+    assert_eq!(proxy.sever("INCR"), 2, "the connections of the sweeps");
+    proxy.hold_replies(None);
+    let _ = timeout(DUE, async {
+        tokio::join!(left_stream.next(), right_stream.next())
+    })
+    .await;
+    let held = scored(&pool, due).await;
+    let [(_, score)] = held.as_slice() else {
+        panic!("one entry is waiting, not {}", held.len());
+    };
+    let ahead = score - epoch_ms();
+    assert!(ahead <= 30_000.0, "postponed by {ahead} ms");
+    left.shutdown().await?;
+    right.shutdown().await?;
+    admin.shutdown().await?;
+    Ok(())
 }

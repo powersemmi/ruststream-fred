@@ -16,12 +16,13 @@ Each read of the subscription sweeps the set and returns an entry claimed more t
 One instance claims an old record by moving its score to now (`ZADD XX INCR`), looks the entry up with `LPOS`, moves it with `LPUSH` onto the queue and `LREM` from the processing list, and then removes the record with `ZREM`.
 A crash, a stop of the service or a lost connection on the way leaves the record in the set, and the entry is moved again `min_idle` later.
 If it was on the queue already, it is handled twice.
-A move that Redis refuses is tried again at the next read.
+An `LPUSH` that Redis refuses is tried again at the next read, and an `LREM` that it refuses `min_idle` later.
 A claim the set refuses, as it can while a [cluster moves its slot](../broker/cluster.md#while-slots-move), is delivered all the same, and a warning says it is untracked.
 
 An entry can lie on the processing list with no record: a consumer stopped between the move and the record, the set refused it, or the set expired.
 The subscription compares the list with the set when it opens and then once per `min_idle`, reading both a page of 128 at a time.
 It records an entry that two comparisons in a row found without one, so such an entry comes back within three `min_idle` of a running subscription.
+While two instances sweep, equal payloads left by a crashed instance can lose their records, and such an entry then takes up to three `min_idle` longer to come back.
 The next comparison also waits at least twenty times what the last one took.
 A very long processing list therefore makes it rarer, and such an entry takes longer to come back.
 The same comparison keeps a record left behind by a settled entry from returning an equal payload that is still being handled: a record is dropped when the list holds fewer copies of its payload than records.

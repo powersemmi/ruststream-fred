@@ -344,11 +344,16 @@ pub(crate) async fn sweep_orphans(
             redirect::once(|| client.lpos(processing_key, value.clone(), None, Some(wanted), None))
                 .await
                 .map_err(RedisError::stream)?;
-        if copies.len() >= members
-            && let Err(err) = requeue(pool, main_key, processing_key, value).await
-        {
-            lease::release(pool, &cfg.zset_key, &member, score, until).await;
-            return Err(RedisError::stream(err));
+        if copies.len() >= members {
+            if let Err(err) = push_back(pool, main_key, &value).await {
+                lease::release(pool, &cfg.zset_key, &member, score, until).await;
+                return Err(RedisError::stream(err));
+            }
+            // The entry is on the queue, so a failure here keeps the claim: moved again at the
+            // next read, it would gain a copy with every read that fails.
+            take_off(pool, processing_key, &value)
+                .await
+                .map_err(RedisError::stream)?;
         }
         forget_member(pool, cfg, &member).await?;
         if let Some(held) = held_by.get_mut(&hash) {
@@ -525,21 +530,16 @@ async fn forget_member(
         .map_err(RedisError::stream)
 }
 
-/// Sends an orphaned `value` back to the main list, then takes it off the processing list.
-async fn requeue(
-    pool: &Pool,
-    main_key: &str,
-    processing_key: &str,
-    value: Vec<u8>,
-) -> Result<(), Error> {
-    // Each client of the pool learns of a slot's move on its own, so either command can be refused
-    // by the redirect after the one before it went through.
+/// Sends an orphaned `value` back to the main list.
+async fn push_back(pool: &Pool, main_key: &str, value: &[u8]) -> Result<(), Error> {
     let client = pick(pool);
-    let push = || client.lpush::<(), _, _>(main_key, value.clone());
-    redirect::again(push().await, push).await?;
+    redirect::once(|| client.lpush::<(), _, _>(main_key, value.to_vec())).await
+}
+
+/// Takes one copy of `value`, which is on the main list again, off the processing list.
+async fn take_off(pool: &Pool, processing_key: &str, value: &[u8]) -> Result<(), Error> {
     let client = pick(pool);
-    let remove = || client.lrem::<(), _, _>(processing_key, 1, value.clone());
-    redirect::again(remove().await, remove).await
+    redirect::once(|| client.lrem::<(), _, _>(processing_key, 1, value.to_vec())).await
 }
 
 #[cfg(test)]
