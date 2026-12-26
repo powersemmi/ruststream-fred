@@ -77,6 +77,7 @@ import TabItem from '@theme/TabItem';
 使用恢复集合时必须设置 `min_idle`，没有它的订阅无法启动。
 把它设得比任务最长的耗时还长：值太短，会从仍在处理的工作者手中拿走任务，缩略图就会被渲染两次。
 [`recovery_ttl`](api:ruststream_fred::list::RedisList::recovery_ttl) 让被放弃的恢复集合过期，它必须比 `min_idle` 长。
+它跟踪过的条目仍留在处理中列表上，下一个订阅会重新登记它们。
 
 分值是挂钟时间的毫秒数，所以服务各主机的时钟需要一致。
 

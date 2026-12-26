@@ -637,6 +637,25 @@ impl State {
                 Ok(int(self.keys.zset(&key, now)?.map_or(0, HashMap::len)))
             }
             "ZRANGEBYSCORE" => self.zrangebyscore(args, now),
+            // The whole set in one page, which the protocol allows: `COUNT` is a hint.
+            "ZSCAN" => {
+                let key = args.bytes()?;
+                let _cursor = args.bytes()?;
+                if args.word("COUNT") {
+                    args.int()?;
+                }
+                args.done()?;
+                let members = self.keys.zset(&key, now)?.into_iter().flatten();
+                let page = members
+                    .flat_map(|(member, score)| {
+                        [bulk(member.clone()), bulk(Bytes::from(float_text(*score)))]
+                    })
+                    .collect();
+                Ok(Value::Array(vec![
+                    bulk(Bytes::from_static(b"0")),
+                    Value::Array(page),
+                ]))
+            }
             "ZREMRANGEBYSCORE" => {
                 let key = args.bytes()?;
                 let (min, max) = (Bound::parse(args)?, Bound::parse(args)?);

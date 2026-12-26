@@ -23,6 +23,7 @@ use futures::{Stream, StreamExt};
 use ruststream::runtime::App;
 use ruststream::testing::TestApp;
 use ruststream::{Broker, ConnectedBroker, OutgoingMessage, Publisher, Settle, Subscriber};
+use ruststream_fred::pipeline::RedisPipelineSteps;
 use ruststream_fred::stream::prelude::*;
 use ruststream_fred::{
     ConnectedRedisBroker, DelayedRetry, RedisBroker, RedisList, RedisListPublish,
@@ -32,6 +33,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::hold_renewal::until;
 use crate::live;
+use crate::live::acl::with_user;
+use crate::live::log::Log;
 use crate::live::proxy::Proxy;
 
 type Outcome = Result<(), Box<dyn Error>>;
@@ -42,6 +45,9 @@ const AGED: Duration = Duration::from_millis(1300);
 const BLOCK: Duration = Duration::from_millis(100);
 /// How long a delivery that is due is waited for.
 const DUE: Duration = Duration::from_secs(3);
+/// How long an entry without a claim is waited for: two comparisons a [`MIN_IDLE`] apart, then a
+/// whole [`MIN_IDLE`] before it is due.
+const UNTRACKED: Duration = Duration::from_secs(5);
 
 /// What happens to the sweep while the server's answer to its command is on the way.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -563,6 +569,310 @@ async fn live_o2_an_orphan_survives_a_resent_first_claim() -> Outcome {
     an_orphan_survives("sweeps.o2.claim-resent", Cut::Severed, At::Claim).await
 }
 
+/// Cuts the move of an entry to the processing list before the claim is tracked.
+async fn a_moved_entry_survives(key: &str, cut: Cut) -> Outcome {
+    let Some((url, admin, [queue, processing, claims])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    let proxy = Proxy::start(&url).await;
+    let broker = through(&proxy.url()).await?;
+    let mut consumer = broker.subscribe_list(reliable(key)).await?;
+    push(&admin, key, b"moved").await?;
+    proxy.hold_replies(Some("BLMOVE"));
+    let back = {
+        let mut stream = Box::pin(consumer.stream());
+        tokio::select! {
+            _ = stream.next() => panic!("nothing can arrive while the move is unanswered"),
+            () = until(async || llen(&pool, &processing).await == 1) => {}
+        }
+        match cut {
+            Cut::Dropped => {
+                drop(stream);
+                proxy.hold_replies(None);
+                drop(consumer);
+                {
+                    let mut next = broker.subscribe_list(reliable(key)).await?;
+                    drain(next.stream(), UNTRACKED).await
+                }
+            }
+            Cut::Severed => {
+                assert_eq!(proxy.sever("BLMOVE"), 1, "the connection of the move");
+                proxy.hold_replies(None);
+                drain(stream, UNTRACKED).await
+            }
+            Cut::Nothing => {
+                proxy.hold_replies(None);
+                drain(stream, UNTRACKED).await
+            }
+        }
+    };
+    assert_eq!(
+        back,
+        [b"moved".to_vec()],
+        "queue {}, processing {}, claims {}",
+        llen(&pool, &queue).await,
+        llen(&pool, &processing).await,
+        zcard(&pool, &claims).await,
+    );
+    broker.shutdown().await?;
+    admin.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_c1_a_moved_entry_is_delivered_control() -> Outcome {
+    a_moved_entry_survives("sweeps.c1.control", Cut::Nothing).await
+}
+
+#[tokio::test]
+async fn live_c1_a_moved_entry_survives_a_dropped_subscription() -> Outcome {
+    a_moved_entry_survives("sweeps.c1.dropped", Cut::Dropped).await
+}
+
+#[tokio::test]
+async fn live_c1_a_moved_entry_survives_a_lost_connection() -> Outcome {
+    a_moved_entry_survives("sweeps.c1.severed", Cut::Severed).await
+}
+
+#[subscriber(RedisList::new("sweeps.c1.window").reliable().min_idle(MIN_IDLE).recovery_zset("sweeps.c1.window.claims").block(BLOCK))]
+async fn windowed(_order: &Stopped) -> HandlerOutcome {
+    HandlerOutcome::ack()
+}
+
+fn window_service(url: &str) -> impl App + use<> {
+    RustStream::new(AppInfo::new("sweeps", "0.1.0"))
+        .with_broker(RedisBroker::standalone(url), |b| {
+            b.include(windowed.pipeline())
+        })
+}
+
+/// A `.pipeline()` service is stopped, or not, while the answer to its pipelined claim is on the
+/// way.
+async fn a_service_keeps_the_entries_it_was_claiming(stop: bool) -> Outcome {
+    let Some((url, admin, [queue, processing, claims])) = list_admin("sweeps.c1.window").await?
+    else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    for id in 0..3 {
+        push(&admin, &queue, format!("{{\"id\":{id}}}").as_bytes()).await?;
+    }
+    let proxy = Proxy::start(&url).await;
+    proxy.hold_replies(Some("LMOVE"));
+    let tb = TestApp::start_live(window_service(&proxy.url())).await?;
+    until(async || llen(&pool, &processing).await == 3).await;
+    if stop {
+        let release = async {
+            // The stopping service sends nothing on the connection that waits for this answer,
+            // so the drop of its stream has no sign outside: the answer is held well past it.
+            sleep(Duration::from_millis(500)).await;
+            proxy.hold_replies(None);
+        };
+        let (stopped, ()) = tokio::join!(tb.shutdown(), release);
+        stopped?;
+    } else {
+        proxy.hold_replies(None);
+        until(async || llen(&pool, &processing).await == 0).await;
+        tb.shutdown().await?;
+    }
+    // A consumer started afterwards takes what the set still tracks.
+    let tb = TestApp::start_live(window_service(&url)).await?;
+    sleep(UNTRACKED).await;
+    tb.shutdown().await?;
+    assert_eq!(
+        llen(&pool, &processing).await,
+        0,
+        "queue {}, claims {}",
+        llen(&pool, &queue).await,
+        zcard(&pool, &claims).await,
+    );
+    admin.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_c1_a_window_claim_is_delivered_control() -> Outcome {
+    a_service_keeps_the_entries_it_was_claiming(false).await
+}
+
+#[tokio::test]
+async fn live_c1_an_ordinary_stop_keeps_a_window_claim() -> Outcome {
+    a_service_keeps_the_entries_it_was_claiming(true).await
+}
+
+/// An entry moved to the processing list and tracked by nothing, as a claim cut before its
+/// `ZADD` leaves it.
+async fn move_untracked(pool: &Pool, queue: &str, processing: &str) -> Outcome {
+    let _: Value = pool
+        .lmove(
+            queue,
+            processing,
+            fred::types::lists::LMoveDirection::Right,
+            fred::types::lists::LMoveDirection::Left,
+        )
+        .await?;
+    Ok(())
+}
+
+/// A claim on its way looks like an entry without one, so one look is not enough to track it.
+#[tokio::test]
+async fn live_c1_an_entry_is_tracked_on_the_second_look() -> Outcome {
+    let key = "sweeps.c1.looks";
+    let Some((_, admin, [queue, processing, claims])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    push(&admin, key, b"untracked").await?;
+    move_untracked(&pool, &queue, &processing).await?;
+    let mut consumer = admin.subscribe_list(reliable(key)).await?;
+    let mut stream = Box::pin(consumer.stream());
+    assert!(timeout(MIN_IDLE / 2, stream.next()).await.is_err());
+    assert_eq!(zcard(&pool, &claims).await, 0, "tracked on the first look");
+    assert!(timeout(MIN_IDLE, stream.next()).await.is_err());
+    assert_eq!(zcard(&pool, &claims).await, 1, "tracked on the second look");
+    let message = timeout(DUE, stream.next()).await?.expect("open")?;
+    message.ack().await?;
+    admin.shutdown().await?;
+    Ok(())
+}
+
+/// A comparison that takes long, as one of a very long list does, is made again no sooner than
+/// twenty times what it took.
+#[tokio::test]
+async fn live_a_slow_comparison_is_made_less_often() -> Outcome {
+    let key = "sweeps.c1.slow";
+    let Some((url, admin, [queue, processing, claims])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    push(&admin, key, b"untracked").await?;
+    move_untracked(&pool, &queue, &processing).await?;
+    let proxy = Proxy::start(&url).await;
+    let broker = through(&proxy.url()).await?;
+    let mut consumer = broker.subscribe_list(reliable(key)).await?;
+    let mut stream = Box::pin(consumer.stream());
+    proxy.stall_command(Some("ZSCAN"));
+    tokio::select! {
+        _ = stream.next() => panic!("the comparison is held back"),
+        () = until(async || proxy.sent("ZSCAN") == 1) => {}
+    }
+    // The comparison goes on waiting, so it takes this long, and the next is due 8 s after it
+    // started rather than a second.
+    assert!(
+        timeout(Duration::from_millis(400), stream.next())
+            .await
+            .is_err()
+    );
+    proxy.stall_command(None);
+    assert!(timeout(MIN_IDLE * 3, stream.next()).await.is_err());
+    assert_eq!(
+        zcard(&pool, &claims).await,
+        0,
+        "compared again within min_idle"
+    );
+    broker.shutdown().await?;
+    admin.shutdown().await?;
+    Ok(())
+}
+
+/// Instances that find the same equal copies name them the same way, so each copy is tracked, and
+/// run, once.
+#[tokio::test]
+async fn live_c1_equal_untracked_copies_run_once_each() -> Outcome {
+    let key = "sweeps.c1.equal";
+    let Some((url, admin, [queue, processing, claims])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    for _ in 0..3 {
+        push(&admin, key, b"same").await?;
+        move_untracked(&pool, &queue, &processing).await?;
+    }
+    let other = through(&url).await?;
+    let mut left = admin.subscribe_list(reliable(key)).await?;
+    let mut right = other.subscribe_list(reliable(key)).await?;
+    let (left, right) = tokio::join!(
+        drain(left.stream(), UNTRACKED),
+        drain(right.stream(), UNTRACKED)
+    );
+    assert_eq!(left.len() + right.len(), 3);
+    assert_eq!(
+        (llen(&pool, &processing).await, zcard(&pool, &claims).await),
+        (0, 0)
+    );
+    other.shutdown().await?;
+    admin.shutdown().await?;
+    Ok(())
+}
+
+/// A pop still blocked when the subscription is dropped is interrupted, so what is published
+/// afterwards stays in the queue.
+#[tokio::test]
+async fn live_c1_a_dropped_idle_pop_takes_nothing() -> Outcome {
+    let key = "sweeps.c1.idle";
+    let Some((url, admin, [queue, processing, _])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    let broker = through(&url).await?;
+    let mut consumer = broker
+        .subscribe_list(reliable(key).block(Duration::from_secs(5)))
+        .await?;
+    {
+        let mut stream = pin!(consumer.stream());
+        assert!(
+            timeout(Duration::from_millis(300), stream.next())
+                .await
+                .is_err()
+        );
+    }
+    drop(consumer);
+    broker.shutdown().await?;
+    push(&admin, key, b"later").await?;
+    assert_eq!(
+        (llen(&pool, &queue).await, llen(&pool, &processing).await),
+        (1, 0)
+    );
+    admin.shutdown().await?;
+    Ok(())
+}
+
+/// The consumer is away for longer than the set's `ttl`, then starts again: the entry comes back,
+/// as the documentation says, tracked anew where the set expired.
+async fn an_orphan_waits_out_an_absence(key: &str, ttl: Option<Duration>) -> Outcome {
+    let Some((_, admin, [queue, processing, claims])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    let source = || ttl.map_or_else(|| reliable(key), |ttl| reliable(key).recovery_ttl(ttl));
+    push(&admin, key, b"orphan").await?;
+    abandon(&admin, source()).await?;
+    sleep(Duration::from_millis(2300)).await;
+    let mut consumer = admin.subscribe_list(source()).await?;
+    let back = drain(consumer.stream(), UNTRACKED).await;
+    assert_eq!(
+        back,
+        [b"orphan".to_vec()],
+        "queue {}, processing {}, claims {}",
+        llen(&pool, &queue).await,
+        llen(&pool, &processing).await,
+        zcard(&pool, &claims).await,
+    );
+    admin.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_t1_an_orphan_waits_without_a_ttl_control() -> Outcome {
+    an_orphan_waits_out_an_absence("sweeps.t1.control", None).await
+}
+
+#[tokio::test]
+async fn live_t1_an_orphan_outlives_the_ttl_of_the_set() -> Outcome {
+    an_orphan_waits_out_an_absence("sweeps.t1.ttl", Some(Duration::from_secs(2))).await
+}
+
 /// An entry held longer than `min_idle` is acknowledged while the claim of a sweep is on its way.
 #[tokio::test]
 async fn live_a1_an_ack_beside_a_sweep_repeats_nothing() -> Outcome {
@@ -657,4 +967,143 @@ async fn live_a2_two_sweeps_move_an_entry_once() -> Outcome {
     other.shutdown().await?;
     admin.shutdown().await?;
     Ok(())
+}
+
+/// Two equal payloads, one orphaned and one being worked on within `min_idle`.
+///
+/// With `tracked_after_its_settle` the first one was settled and its claim stayed in the set, as
+/// after a death between the `LREM` and the `ZREM` of a settle: then nothing is left to recover.
+async fn equal_values_run_once_each(key: &str, tracked_after_its_settle: bool) -> Outcome {
+    let Some((_, admin, [_, processing, claims])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    push(&admin, key, b"same").await?;
+    abandon(&admin, reliable(key)).await?;
+    if tracked_after_its_settle {
+        let value: Value = pool.lindex(&processing, 0).await?;
+        let _: i64 = pool.lrem(&processing, 1, value).await?;
+    }
+    sleep(Duration::from_millis(600)).await;
+    push(&admin, key, b"same").await?;
+    let mut worker = admin.subscribe_list(reliable(key)).await?;
+    let mut stream = Box::pin(worker.stream());
+    let second = timeout(DUE, stream.next()).await?.expect("open")?;
+    // The first claim is past `min_idle` now, the second is not.
+    sleep(Duration::from_millis(600)).await;
+    let next = timeout(Duration::from_millis(200), stream.next()).await;
+    let repeats = usize::from(next.is_ok());
+    let owed = usize::from(!tracked_after_its_settle);
+    assert_eq!(
+        repeats,
+        owed,
+        "claims {}, processing {}",
+        zcard(&pool, &claims).await,
+        llen(&pool, &processing).await,
+    );
+    second.ack().await?;
+    admin.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_a3_an_equal_orphan_is_recovered_control() -> Outcome {
+    equal_values_run_once_each("sweeps.a3.orphan", false).await
+}
+
+#[tokio::test]
+async fn live_a3_a_settled_claim_repeats_no_equal_value() -> Outcome {
+    equal_values_run_once_each("sweeps.a3.settled", true).await
+}
+
+/// Every command a list subscription with recovery sends in the releases without the comparison,
+/// and nothing beyond.
+const RELEASED_RIGHTS: &[&str] = &[
+    "-@all",
+    "+@connection",
+    "+info",
+    "+lmove",
+    "+blmove",
+    "+lrem",
+    "+lpush",
+    "+zadd",
+    "+zrem",
+    "+zrangebyscore",
+    "+lpos",
+    "+pexpire",
+];
+
+/// A user who may not compare the processing list with the set still gets new entries and the
+/// orphans the set records. The sweep says once which right it lacks, and leaves alone what only
+/// the comparison could find.
+async fn a_sweep_goes_on_without_a_right(user: &str, rules: &[&str], right: &str) -> Outcome {
+    let key = format!("sweeps.{user}");
+    let Some((url, admin, [queue, processing, claims])) = list_admin(&key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    push(&admin, &key, b"orphan").await?;
+    abandon(&admin, reliable(&key)).await?;
+    push(&admin, &key, b"unrecorded").await?;
+    move_untracked(&pool, &queue, &processing).await?;
+    push(&admin, &key, b"fresh").await?;
+    sleep(AGED).await;
+
+    with_user(&url, user, rules, async |broker, _| {
+        let log = Log::default();
+        let _logged = log.capture();
+        let mut consumer = broker.subscribe_list(reliable(&key)).await.expect("open");
+        let mut stream = Box::pin(consumer.stream());
+        let mut back = BTreeSet::new();
+        for _ in 0..2 {
+            let message = timeout(DUE, stream.next())
+                .await
+                .expect("a delivery")
+                .expect("open")
+                .expect("a read");
+            back.insert(message.payload().to_vec());
+            message.ack().await.expect("ack");
+        }
+        assert_eq!(
+            back,
+            BTreeSet::from([b"fresh".to_vec(), b"orphan".to_vec()])
+        );
+        assert!(
+            timeout(UNTRACKED, stream.next()).await.is_err(),
+            "nothing else is found"
+        );
+        let warned: Vec<String> = log
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("without a claim is not found"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{:?}", log.lines());
+        assert!(
+            warned[0].contains(&format!("right={right:?}")),
+            "{warned:?}"
+        );
+    })
+    .await?;
+    assert_eq!(
+        (llen(&pool, &processing).await, zcard(&pool, &claims).await),
+        (1, 0),
+        "the unrecorded entry stays"
+    );
+    admin.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_acl_the_rights_of_an_earlier_release_are_enough() -> Outcome {
+    a_sweep_goes_on_without_a_right("sweep-released", RELEASED_RIGHTS, "LRANGE").await
+}
+
+#[tokio::test]
+async fn live_acl_a_sweep_goes_on_without_lrange() -> Outcome {
+    a_sweep_goes_on_without_a_right("sweep-no-lrange", &["-lrange"], "LRANGE").await
+}
+
+#[tokio::test]
+async fn live_acl_a_sweep_goes_on_without_zscan() -> Outcome {
+    a_sweep_goes_on_without_a_right("sweep-no-zscan", &["-zscan"], "ZSCAN").await
 }

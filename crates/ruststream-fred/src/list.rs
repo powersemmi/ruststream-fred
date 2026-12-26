@@ -52,7 +52,7 @@ use crate::partition::{RedisPublishOptions, resolved_headers};
 use crate::pipeline::{ListForm, Round, RoundMessage, Window, transaction_edge};
 use crate::publisher::joins_round;
 use crate::read_pause::ReadPause;
-use crate::recovery::{self, RecoveryConfig};
+use crate::recovery::{self, RecoveryConfig, Watch};
 use crate::redirect;
 use crate::{error::RedisError, message::PARTITION_KEY_HEADER};
 use tracing::warn;
@@ -400,8 +400,10 @@ impl<Env> RedisList<Env> {
 
     /// An optional auto-cleanup TTL on the recovery ZSET key (refreshed on every claim).
     ///
-    /// When set it must exceed [`min_idle`](Self::min_idle) (and the longest legitimate handler
-    /// runtime), or in-flight tracking is dropped before the watchdog can act.
+    /// An absence of every consumer longer than it drops the set, and the entries left on the
+    /// processing list are tracked anew by the next subscription: they come back up to two
+    /// [`min_idle`](Self::min_idle) later than tracked ones. Set it above `min_idle` and the
+    /// longest handler runtime, so the claims of running handlers outlive it.
     pub const fn recovery_ttl(mut self, ttl: Duration) -> Self {
         self.recovery_ttl = Some(ttl);
         self
@@ -567,7 +569,8 @@ impl<Env: Envelope> Subscriber for RedisListSubscriber<Env> {
     /// # Cancel safety
     ///
     /// Dropping the returned stream between items is safe. In reliable mode an entry already moved
-    /// to the processing list but not yet settled stays there until acked or recovered manually.
+    /// to the processing list but not yet settled stays there until acked, or until the
+    /// [recovery watchdog](RedisList::recovery_zset) returns it.
     fn stream(&mut self) -> impl Stream<Item = Result<Self::Message, Self::Error>> + Send + '_ {
         self.0.stream()
     }
@@ -611,6 +614,8 @@ pub(crate) struct ListWire<Env> {
     block: Duration,
     envelope: Env,
     recovery: Option<RecoveryConfig>,
+    /// What the recovery sweep remembers from one read to the next.
+    watch: Watch,
     /// The wait before the next read while reads fail.
     pause: ReadPause,
     /// The subscription's registration with the in-process server; empty on a real connection.
@@ -659,6 +664,7 @@ impl<Env: Envelope> ListWire<Env> {
             block,
             envelope,
             recovery,
+            watch: Watch::default(),
             pause: ReadPause::default(),
             tap,
             shared,
@@ -697,7 +703,7 @@ impl<Env: Envelope> ListWire<Env> {
     }
 
     /// One read of [`next_entry`](Self::next_entry).
-    async fn read_entry(&self) -> Result<Option<RedisListMessage<Env>>, RedisError> {
+    async fn read_entry(&mut self) -> Result<Option<RedisListMessage<Env>>, RedisError> {
         // In process the pop below cannot block, so its wait is taken here, before the recovery
         // sweep, which then finds what went stale while it waited.
         #[cfg(feature = "testing")]
@@ -708,8 +714,14 @@ impl<Env: Envelope> ListWire<Env> {
         let secs = block_secs(self.block);
         if self.reliable {
             if let Some(cfg) = &self.recovery {
-                recovery::sweep_orphans(self.connection.pool(), cfg, &self.key, &self.processing)
-                    .await?;
+                recovery::sweep_orphans(
+                    self.connection.pool(),
+                    cfg,
+                    &mut self.watch,
+                    &self.key,
+                    &self.processing,
+                )
+                .await?;
             }
             let client = self.reader.client();
             let value: Option<Bytes> = empty_on_timeout(
@@ -796,7 +808,7 @@ impl<Env: Envelope> ListWire<Env> {
 
     /// One read of [`claim`](Self::claim).
     async fn claim_once(
-        &self,
+        &mut self,
         count: usize,
         into: &mut VecDeque<Claimed>,
     ) -> Result<(), RedisError> {
@@ -806,8 +818,14 @@ impl<Env: Envelope> ListWire<Env> {
         let before = into.len();
         if self.reliable {
             if let Some(cfg) = &self.recovery {
-                recovery::sweep_orphans(self.connection.pool(), cfg, &self.key, &self.processing)
-                    .await?;
+                recovery::sweep_orphans(
+                    self.connection.pool(),
+                    cfg,
+                    &mut self.watch,
+                    &self.key,
+                    &self.processing,
+                )
+                .await?;
             }
             let mut refused = self.claim_pipelined(count, into).await?;
             // A finished move refuses the whole pipeline once, and the client has the new slot
@@ -998,8 +1016,8 @@ impl<Env: Envelope> ListWire<Env> {
             subscription = self.key.as_str(),
             queue = cfg.zset_key.as_str(),
             %error,
-            "an entry is delivered untracked: a crash before it is settled leaves it on the \
-             processing list"
+            "an entry is delivered untracked: until the recovery sweep finds it on the processing \
+             list and tracks it, only its settlement takes it off"
         );
     }
 

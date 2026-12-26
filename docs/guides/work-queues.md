@@ -77,6 +77,7 @@ As the subscription reads, it moves every entry idle longer than `min_idle` back
 `min_idle` is required with the recovery set, and a subscription without it does not start.
 Set it above the longest time a job ever takes: a shorter value takes a job away from a worker that is still on it, and the thumbnail is rendered twice.
 [`recovery_ttl`](api:ruststream_fred::list::RedisList::recovery_ttl) expires an abandoned recovery set, and has to be longer than `min_idle`.
+The entries it tracked stay on the processing list, and the next subscription tracks them anew.
 
 The scores are wall-clock milliseconds, so the clocks of the service's hosts need to agree.
 

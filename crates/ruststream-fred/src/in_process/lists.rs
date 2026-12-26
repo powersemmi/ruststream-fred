@@ -182,11 +182,24 @@ impl State {
             "LPOS" => {
                 let key = args.bytes()?;
                 let value = args.bytes()?;
+                let count = if args.word("COUNT") {
+                    Some(usize::try_from(args.int()?).unwrap_or(0))
+                } else {
+                    None
+                };
                 args.done()?;
                 let list = self.keys.list(&key, now)?;
-                Ok(list
-                    .and_then(|list| list.iter().position(|entry| *entry == value))
-                    .map_or(Value::Null, int))
+                let mut found = list
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(_, entry)| **entry == value)
+                    .map(|(at, _)| int(at));
+                Ok(match count {
+                    None => found.next().unwrap_or(Value::Null),
+                    Some(0) => Value::Array(found.collect()),
+                    Some(wanted) => Value::Array(found.take(wanted).collect()),
+                })
             }
             "LINDEX" => {
                 let key = args.bytes()?;

@@ -1713,6 +1713,50 @@ async fn a_list_recovery_without_min_idle_is_refused_in_process_too() {
     assert!(format!("{err}").contains("needs a min_idle"), "got {err}");
 }
 
+/// The comparison of the processing list with the recovery set runs on the in-process server too:
+/// an entry no claim tracks comes back, equal payloads once each. A read there waits for an entry,
+/// so later entries are what wake it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untracked_entry_is_recovered_in_process() {
+    let broker = connected().await;
+    let pool = broker.pool_handle().expect("pool");
+    for body in ["same", "same", "other"] {
+        let _: i64 = pool
+            .lpush("untracked.processing", body)
+            .await
+            .expect("lpush");
+    }
+    let mut consumer = broker
+        .subscribe_list(
+            RedisList::new("untracked")
+                .reliable()
+                .min_idle(Duration::from_millis(100))
+                .recovery_zset("untracked.claims")
+                .block(Duration::from_millis(20)),
+        )
+        .await
+        .expect("subscribe");
+    let mut stream = Box::pin(consumer.stream());
+    let mut bodies = Vec::new();
+    for tick in 0..3 {
+        let _: i64 = pool.lpush("untracked", "tick").await.expect("lpush");
+        // The first two wakes look, the third finds the tracked entries due.
+        let owed = if tick == 2 { 4 } else { 1 };
+        for _ in 0..owed {
+            let message: ruststream_fred::list::RedisListMessage = next_message(&mut stream).await;
+            bodies.push(message.payload().to_vec());
+            message.ack().await.expect("ack");
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    bodies.retain(|body| body != b"tick");
+    bodies.sort();
+    assert_eq!(bodies, [&b"other"[..], b"same", b"same"]);
+    let left: u64 = pool.llen("untracked.processing").await.expect("llen");
+    let claims: u64 = pool.zcard("untracked.claims").await.expect("zcard");
+    assert_eq!((left, claims), (0, 0));
+}
+
 /// A pattern registration that names no destination for its copies refuses to start, because the
 /// descriptor addresses none itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

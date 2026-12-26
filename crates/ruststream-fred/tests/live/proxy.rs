@@ -44,7 +44,9 @@ struct Once {
 }
 
 /// The commands a test can count and hold back.
-const COUNTED: [&str; 6] = ["EVALSHA", "XPENDING", "XCLAIM", "ZREM", "QUIT", "INCR"];
+const COUNTED: [&str; 7] = [
+    "EVALSHA", "XPENDING", "XCLAIM", "ZREM", "QUIT", "INCR", "ZSCAN",
+];
 
 type Sent = [AtomicUsize; COUNTED.len()];
 
