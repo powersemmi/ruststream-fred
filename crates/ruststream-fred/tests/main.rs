@@ -22,6 +22,8 @@ mod framing;
 mod fred_pool;
 mod harness_manual;
 mod hold;
+mod hold_limits;
+mod hold_renewal;
 mod in_process_fred;
 mod integration_claiming;
 mod integration_fred;

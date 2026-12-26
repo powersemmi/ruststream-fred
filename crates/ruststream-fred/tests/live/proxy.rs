@@ -19,49 +19,135 @@ pub(crate) struct Proxy {
 
 #[derive(Default)]
 struct Links {
-    /// One per accepted connection, in the order they were accepted.
-    open: Mutex<Vec<AbortHandle>>,
+    /// One per accepted connection, in the order they were accepted, with what it sent last.
+    open: Mutex<Vec<(AbortHandle, Request)>>,
     refusing: AtomicBool,
     /// While set, what either side sends waits in the proxy.
     stalled: watch::Sender<bool>,
-    /// While set, a script waits in the proxy, and what follows it on its connection with it.
-    stalled_scripts: watch::Sender<bool>,
-    /// How many scripts clients sent through.
-    scripts: Arc<AtomicUsize>,
+    /// While set, that command waits in the proxy, and what follows it on its connection with it.
+    stalled_command: watch::Sender<Option<&'static str>>,
+    /// While set, the first connection that sends that command waits in the proxy, and no other.
+    stalled_once: Arc<watch::Sender<Option<Once>>>,
+    /// How many of each [`COUNTED`] command clients sent through.
+    sent: Arc<Sent>,
     /// The command whose replies wait in the proxy, if any.
     held_replies: watch::Sender<Option<&'static str>>,
+    /// The command whose next reply is the last thing its connection carries, if any.
+    last_reply: Mutex<Option<&'static str>>,
+}
+
+/// A command held back on one connection only.
+#[derive(Clone, Copy)]
+struct Once {
+    command: &'static str,
+    taken: bool,
+}
+
+/// The commands a test can count and hold back.
+const COUNTED: [&str; 3] = ["EVALSHA", "XPENDING", "XCLAIM"];
+
+type Sent = [AtomicUsize; COUNTED.len()];
+
+fn counted(command: &str) -> usize {
+    COUNTED
+        .iter()
+        .position(|name| *name == command)
+        .unwrap_or_else(|| panic!("the proxy does not count {command}"))
+}
+
+/// Finds the [`COUNTED`] commands in the requests of one connection, a name cut by two reads too.
+struct Commands {
+    /// The end of the last read, too short to hold a name of its own.
+    tail: Vec<u8>,
+    sent: Arc<Sent>,
+    stalled: watch::Receiver<Option<&'static str>>,
+    stalled_once: Arc<watch::Sender<Option<Once>>>,
+}
+
+impl Commands {
+    /// Counts the commands `chunk` ends, and waits while one of them is held back.
+    async fn pass(&mut self, chunk: &[u8]) -> bool {
+        let seen = self.tail.len();
+        self.tail.extend_from_slice(chunk);
+        let found: [usize; COUNTED.len()] = std::array::from_fn(|command| {
+            let word = format!("{}\r\n", COUNTED[command]).into_bytes();
+            self.tail
+                .windows(word.len())
+                .enumerate()
+                .filter(|&(at, part)| at + word.len() > seen && part == word)
+                .count()
+        });
+        for (sent, found) in self.sent.iter().zip(found) {
+            sent.fetch_add(found, Ordering::SeqCst);
+        }
+        let keep = COUNTED.iter().map(|name| name.len() + 1).max().unwrap_or(0);
+        self.tail.drain(..self.tail.len().saturating_sub(keep));
+        let first = self.stalled_once.send_if_modified(|once| match once {
+            Some(once) if !once.taken && found[counted(once.command)] > 0 => {
+                once.taken = true;
+                true
+            }
+            _ => false,
+        });
+        if first {
+            let mut released = self.stalled_once.subscribe();
+            if released.wait_for(Option::is_none).await.is_err() {
+                return false;
+            }
+        }
+        self.stalled
+            .wait_for(|stalled| stalled.is_none_or(|command| found[counted(command)] == 0))
+            .await
+            .is_ok()
+    }
 }
 
 /// What a connection sent last, which is what a reply on it answers.
 type Request = Arc<Mutex<Vec<u8>>>;
 
+fn names(last: &Request, command: &str) -> bool {
+    last.lock()
+        .expect("last request")
+        .windows(command.len())
+        .any(|word| word == command.as_bytes())
+}
+
 /// What a direction notes or waits for besides the stalls.
 enum Direction {
-    Requests(Request),
-    Replies(Request, watch::Receiver<Option<&'static str>>),
+    Requests(Request, Commands),
+    Replies(Request, watch::Receiver<Option<&'static str>>, Arc<Links>),
 }
 
 impl Direction {
-    /// Notes a request, or holds a reply to a held command.
+    /// Notes a request, holding a held command, or holds a reply to a held command.
     async fn pass(&mut self, chunk: &[u8]) -> bool {
         match self {
-            Self::Requests(last) => {
+            Self::Requests(last, commands) => {
                 chunk.clone_into(&mut last.lock().expect("last request"));
-                true
+                commands.pass(chunk).await
             }
-            Self::Replies(last, held) => held
-                .wait_for(|held| {
-                    held.is_none_or(|command| {
-                        !last
-                            .lock()
-                            .expect("last request")
-                            .windows(command.len())
-                            .any(|word| word == command.as_bytes())
-                    })
-                })
+            Self::Replies(last, held, _) => held
+                .wait_for(|held| held.is_none_or(|command| !names(last, command)))
                 .await
                 .is_ok(),
         }
+    }
+
+    /// Whether the connection ends with the chunk just forwarded; new ones are then refused.
+    fn ends(&self) -> bool {
+        let Self::Replies(last, _, links) = self else {
+            return false;
+        };
+        let ends = links
+            .last_reply
+            .lock()
+            .expect("last reply")
+            .take_if(|command| names(last, command))
+            .is_some();
+        if ends {
+            links.refusing.store(true, Ordering::SeqCst);
+        }
+        ends
     }
 }
 
@@ -70,21 +156,14 @@ async fn pipe(
     mut from: OwnedReadHalf,
     mut to: OwnedWriteHalf,
     mut stalled: watch::Receiver<bool>,
-    mut stalled_scripts: watch::Receiver<bool>,
-    scripts: Arc<AtomicUsize>,
     mut direction: Direction,
 ) {
     let mut buffer = [0; 4096];
     while let Ok(read @ 1..) = from.read(&mut buffer).await {
-        let sent = buffer[..read]
-            .windows(b"EVALSHA\r\n".len())
-            .filter(|word| word == b"EVALSHA\r\n")
-            .count();
-        scripts.fetch_add(sent, Ordering::SeqCst);
         if !direction.pass(&buffer[..read]).await
-            || (sent > 0 && stalled_scripts.wait_for(|stalled| !stalled).await.is_err())
             || stalled.wait_for(|stalled| !stalled).await.is_err()
             || to.write_all(&buffer[..read]).await.is_err()
+            || direction.ends()
         {
             return;
         }
@@ -109,26 +188,30 @@ impl Proxy {
                 }
                 let upstream = upstream.clone();
                 let stalled = accepted.stalled.subscribe();
-                let stalled_scripts = accepted.stalled_scripts.subscribe();
-                let scripts = Arc::clone(&accepted.scripts);
+                let commands = Commands {
+                    tail: Vec::new(),
+                    sent: Arc::clone(&accepted.sent),
+                    stalled: accepted.stalled_command.subscribe(),
+                    stalled_once: Arc::clone(&accepted.stalled_once),
+                };
                 let last = Request::default();
                 let held = accepted.held_replies.subscribe();
-                let requests = Direction::Requests(Arc::clone(&last));
-                let replies = Direction::Replies(last, held);
+                let requests = Direction::Requests(Arc::clone(&last), commands);
+                let replies = Direction::Replies(Arc::clone(&last), held, Arc::clone(&accepted));
                 let link = tokio::spawn(async move {
                     let server = TcpStream::connect(upstream).await.expect("upstream");
                     let (client_in, client_out) = client.into_split();
                     let (server_in, server_out) = server.into_split();
                     tokio::select! {
-                        () = pipe(client_in, server_out, stalled.clone(), stalled_scripts.clone(), scripts, requests) => {}
-                        () = pipe(server_in, client_out, stalled, stalled_scripts, Arc::default(), replies) => {}
+                        () = pipe(client_in, server_out, stalled.clone(), requests) => {}
+                        () = pipe(server_in, client_out, stalled, replies) => {}
                     }
                 });
                 accepted
                     .open
                     .lock()
                     .expect("proxy links")
-                    .push(link.abort_handle());
+                    .push((link.abort_handle(), last));
             }
         });
         Self {
@@ -143,9 +226,9 @@ impl Proxy {
         format!("redis://{}", self.address)
     }
 
-    /// The `EVALSHA` commands sent through so far.
-    pub(crate) fn scripts(&self) -> usize {
-        self.links.scripts.load(Ordering::SeqCst)
+    /// How many `command`s were sent through so far.
+    pub(crate) fn sent(&self, command: &str) -> usize {
+        self.links.sent[counted(command)].load(Ordering::SeqCst)
     }
 
     /// Holds back everything on the way in either direction, or lets it through again.
@@ -153,9 +236,19 @@ impl Proxy {
         self.links.stalled.send_replace(stalled);
     }
 
-    /// Holds back the scripts on their way, or lets them through again.
-    pub(crate) fn stall_scripts(&self, stalled: bool) {
-        self.links.stalled_scripts.send_replace(stalled);
+    /// Holds back `command` on its way, or lets it through again.
+    pub(crate) fn stall_command(&self, command: Option<&'static str>) {
+        self.links.stalled_command.send_replace(command);
+    }
+
+    /// Holds back the next `command` on its connection alone, or lets it through again: what other
+    /// connections send overtakes it.
+    pub(crate) fn stall_one(&self, command: Option<&'static str>) {
+        let once = command.map(|command| Once {
+            command,
+            taken: false,
+        });
+        self.links.stalled_once.send_replace(once);
     }
 
     /// Holds back the replies of every connection whose last request names `command`, or lets
@@ -167,14 +260,40 @@ impl Proxy {
     /// Closes the connection accepted `nth`, counted from zero, and every new one from now on.
     pub(crate) fn cut(&self, nth: usize) {
         self.links.refusing.store(true, Ordering::SeqCst);
-        self.links.open.lock().expect("proxy links")[nth].abort();
+        self.links.open.lock().expect("proxy links")[nth].0.abort();
+    }
+
+    /// Closes one connection right after the next reply to `command`, and refuses new ones until
+    /// [`accept`](Self::accept).
+    pub(crate) fn cut_after_reply(&self, command: &'static str) {
+        *self.links.last_reply.lock().expect("last reply") = Some(command);
+    }
+
+    /// Accepts new connections again.
+    pub(crate) fn accept(&self) {
+        self.links.refusing.store(false, Ordering::SeqCst);
+    }
+
+    /// How many connections were accepted so far.
+    pub(crate) fn accepted(&self) -> usize {
+        self.links.open.lock().expect("proxy links").len()
+    }
+
+    /// Closes every connection whose last request names `command`, with whatever reply it was
+    /// still to carry, and says how many there were. New connections are accepted.
+    pub(crate) fn sever(&self, command: &str) -> usize {
+        let open = self.links.open.lock().expect("proxy links");
+        open.iter()
+            .filter(|(link, last)| !link.is_finished() && names(last, command))
+            .inspect(|(link, _)| link.abort())
+            .count()
     }
 }
 
 impl Drop for Proxy {
     fn drop(&mut self) {
         self.accepting.abort();
-        for link in self.links.open.lock().expect("proxy links").iter() {
+        for (link, _) in self.links.open.lock().expect("proxy links").iter() {
             link.abort();
         }
     }

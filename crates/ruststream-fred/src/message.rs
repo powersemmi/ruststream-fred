@@ -288,7 +288,7 @@ impl<Env: Envelope> Settle for RedisMessage<Env> {
     /// [`RedisStream::delayed_retry`](crate::RedisStream::delayed_retry). Elsewhere the runtime
     /// publishes the copy, which the mount site can customise with `out_retry`.
     ///
-    /// A subscription whose user may not run the renewal script holds nothing: it answers as if it
+    /// A subscription whose user may not renew a held entry holds nothing: it answers as if it
     /// claimed nothing on `reclaim`, and leaves the entry to `min_idle` on `claiming`.
     fn supports_nack_after(&self) -> bool {
         self.delay.is_some()

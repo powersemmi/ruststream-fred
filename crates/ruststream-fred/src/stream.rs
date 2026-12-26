@@ -247,6 +247,8 @@ pub struct RedisStream<Env = Inherited> {
     block: Option<Duration>,
     start: StreamStart,
     mode: ReadMode,
+    /// Whether a held entry is renewed by the script.
+    verify_owner: bool,
     delayed_retry: Option<DelayedRetry>,
     /// Where the mount site sends a spent delivery, taken from its retry declaration when the
     /// subscription opens, so the broker writes that name as the stream it is.
@@ -307,6 +309,7 @@ impl RedisStream {
             block: None,
             start: StreamStart::New,
             mode: ReadMode::Fresh,
+            verify_owner: false,
             delayed_retry: None,
             dead_letter: None,
             envelope: Inherited,
@@ -323,8 +326,9 @@ impl RedisStream {
     /// A retry appends nothing: the entry stays pending with the server's delivery count.
     /// `retry()` brings it back to this subscription at once, and `retry_after(delay)` once the
     /// delay has passed. A crash or a shutdown during the delay brings it back after `min_idle`.
-    /// A user who may not run the renewal holds nothing: a retry is then a copy whose count starts
-    /// over, and the start logs a warning.
+    /// Holding takes `XPENDING` and `XCLAIM`; a user who may not run them holds nothing: a retry is
+    /// then a copy whose count starts over, and the start logs a warning.
+    /// [`verify_owner`](Self::verify_owner) changes how the entry is renewed.
     ///
     /// # Examples
     ///
@@ -375,6 +379,7 @@ impl RedisStream {
             block: None,
             start: StreamStart::New,
             mode: ReadMode::Reclaim { min_idle },
+            verify_owner: false,
             delayed_retry: None,
             dead_letter: None,
             envelope: Inherited,
@@ -397,9 +402,10 @@ impl RedisStream {
     /// next read brings it back under its own id with the count one higher, no sooner than
     /// `min_idle` from now. `retry_after(delay)` keeps the entry pending too and renews its idle
     /// time until the delay has passed, shorter or longer than `min_idle`. A crash or a shutdown
-    /// during the delay brings the entry back after `min_idle`, as one more delivery. A user who
-    /// may not run the renewal holds nothing: the delay then rounds up to `min_idle`, and the
-    /// start logs a warning.
+    /// during the delay brings the entry back after `min_idle`, as one more delivery. Holding
+    /// takes `XPENDING` and `XCLAIM`; a user who may not run them holds nothing: the delay then
+    /// rounds up to `min_idle`, and the start logs a warning.
+    /// [`verify_owner`](Self::verify_owner) changes how the entry is renewed.
     /// The delivery reports its count to the runtime, which is what a `max_attempts` declaration
     /// at the mount site caps.
     ///
@@ -459,6 +465,7 @@ impl RedisStream {
             block: None,
             start: StreamStart::New,
             mode: ReadMode::Claiming { min_idle },
+            verify_owner: false,
             delayed_retry: None,
             dead_letter: None,
             envelope: Inherited,
@@ -526,6 +533,7 @@ impl<Env> RedisStream<Env> {
             block: self.block,
             start: self.start,
             mode: self.mode,
+            verify_owner: self.verify_owner,
             delayed_retry: self.delayed_retry,
             dead_letter: self.dead_letter,
             envelope,
@@ -559,6 +567,75 @@ impl<Env> RedisStream<Env> {
     pub const fn block(mut self, block: Duration) -> Self {
         self.block = Some(block);
         self
+    }
+
+    /// A waiting entry is extended only while it is still this subscription's, checked and
+    /// extended in one step on the server.
+    ///
+    /// That step is a script: the user needs `EVAL`, `EVALSHA`, `SCRIPT LOAD`, `XPENDING` and
+    /// `XCLAIM`, and a missing right fails the start. Before Redis 7.0 a missing `EVALSHA`,
+    /// `XPENDING` or `XCLAIM` shows at the first retry instead, as a warning, and retries go on
+    /// without a hold. Without this setting `XPENDING` and `XCLAIM` are enough, and the check and
+    /// the extension are two commands.
+    ///
+    /// Take it on a [`claiming`](Self::claiming) or [`reclaim`](Self::reclaim) subscription where
+    /// a command can be held up on its way for longer than `min_idle`, or where the group is moved
+    /// back while entries wait. An extension that comes too late still loses the entry: another
+    /// instance claims it once it has been idle `min_idle` and handles the message before the
+    /// delay is up, and this instance logs a warning that the entry is no longer its consumer's.
+    /// On a [`new`](Self::new) subscription, which holds nothing, the start is refused.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # mod demo {
+    /// use std::time::Duration;
+    ///
+    /// use ruststream_fred::stream::prelude::*;
+    /// use serde::Deserialize;
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Order {
+    ///     id: u64,
+    ///     in_stock: bool,
+    /// }
+    ///
+    /// // An order out of stock waits five minutes, pending all along, and only this worker's
+    /// // own entry is extended.
+    /// #[subscriber(
+    ///     RedisStream::claiming("orders", Duration::from_secs(30))
+    ///         .group("workers")
+    ///         .verify_owner()
+    /// )]
+    /// async fn handle(order: &Order) -> HandlerOutcome {
+    ///     if !order.in_stock {
+    ///         return HandlerOutcome::retry_after(Duration::from_secs(300));
+    ///     }
+    ///     tracing::info!(order.id, "order");
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// #[ruststream::app]
+    /// fn app() -> impl App {
+    ///     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
+    ///         RedisBroker::standalone("redis://localhost:6379"),
+    ///         |b| {
+    ///             b.include(handle)
+    ///                 .max_attempts(nonzero!(5u32))
+    ///                 .dead_letter("orders.dlq")
+    ///         },
+    ///     )
+    /// }
+    /// # }
+    /// # fn main() {}
+    /// ```
+    pub const fn verify_owner(mut self) -> Self {
+        self.verify_owner = true;
+        self
+    }
+
+    pub(crate) const fn verifies_owner(&self) -> bool {
+        self.verify_owner
     }
 
     /// Where a newly created group starts reading. Ignored if the group already exists. Only

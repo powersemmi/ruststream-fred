@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 use super::args::{Args, bulk, bytes_of, int_of, server_error};
 use super::{Server, State};
-use crate::hold::{PROBE_SCRIPT, RENEW_SCRIPT};
+use crate::hold::renewal::{PROBE_SCRIPT, RENEW_SCRIPT};
 
 /// What `SCRIPT LOAD` answers for the renewal script, in the shape of a SHA1.
 const RENEWAL: &str = "0000000000000000000000000000000072656e77";
