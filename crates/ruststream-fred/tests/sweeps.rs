@@ -9,8 +9,10 @@
 #![cfg(feature = "testing")]
 
 use std::collections::BTreeSet;
+use std::env;
 use std::error::Error;
 use std::pin::pin;
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fred::clients::Pool;
@@ -969,6 +971,76 @@ async fn live_a2_two_sweeps_move_an_entry_once() -> Outcome {
     Ok(())
 }
 
+/// The instances of a rolling update share the set. A member an earlier release wrote, salted with
+/// its process id and a counter, is swept by this one.
+#[tokio::test]
+async fn live_n1_a_member_of_an_earlier_release_is_swept() -> Outcome {
+    let key = "sweeps.n1.old-name";
+    let Some((_, admin, [queue, processing, claims])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    push(&admin, key, b"orphan").await?;
+    move_untracked(&pool, &queue, &processing).await?;
+    let mut old = 1_u32.to_be_bytes().to_vec();
+    old.extend_from_slice(&0_u64.to_be_bytes());
+    old.extend_from_slice(b"orphan");
+    let _: i64 = pool
+        .zadd(
+            &claims,
+            None,
+            None,
+            false,
+            false,
+            (0.0, Value::Bytes(old.into())),
+        )
+        .await?;
+    let mut consumer = admin.subscribe_list(reliable(key)).await?;
+    let mut stream = Box::pin(consumer.stream());
+    // Before two comparisons could have found the entry: the old member alone brought it back.
+    let message = timeout(MIN_IDLE / 2, stream.next()).await?.expect("open")?;
+    assert_eq!(message.payload(), b"orphan");
+    message.ack().await?;
+    assert_eq!(
+        (llen(&pool, &processing).await, zcard(&pool, &claims).await),
+        (0, 0)
+    );
+    admin.shutdown().await?;
+    Ok(())
+}
+
+/// An earlier release sweeps a member of this one: it takes the member out, then moves the twelve
+/// bytes shorter value.
+#[tokio::test]
+async fn live_n1_an_earlier_release_sweeps_a_member_of_this_one() -> Outcome {
+    let key = "sweeps.n1.old-sweep";
+    let Some((_, admin, [queue, processing, claims])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    push(&admin, key, b"orphan").await?;
+    abandon(&admin, reliable(key)).await?;
+    let [(member, _)] = &scored(&pool, &claims).await[..] else {
+        panic!("one claim");
+    };
+    let value = member.as_bytes().expect("bytes")[12..].to_vec();
+    assert_eq!(value, b"orphan");
+    let removed: i64 = pool.zrem(&claims, member.clone()).await?;
+    assert_eq!(removed, 1);
+    let _: i64 = pool
+        .lpush(&queue, Value::Bytes(value.clone().into()))
+        .await?;
+    let _: i64 = pool
+        .lrem(&processing, 1, Value::Bytes(value.into()))
+        .await?;
+    assert_eq!(
+        recovered(&admin, reliable(key)).await?,
+        [b"orphan".to_vec()]
+    );
+    admin.shutdown().await?;
+    Ok(())
+}
+
 /// Two equal payloads, one orphaned and one being worked on within `min_idle`.
 ///
 /// With `tracked_after_its_settle` the first one was settled and its claim stayed in the set, as
@@ -1014,6 +1086,121 @@ async fn live_a3_an_equal_orphan_is_recovered_control() -> Outcome {
 #[tokio::test]
 async fn live_a3_a_settled_claim_repeats_no_equal_value() -> Outcome {
     equal_values_run_once_each("sweeps.a3.settled", true).await
+}
+
+const INSTANCE: &str = "SWEEPS_INSTANCE_KEY";
+
+/// The body of one instance of a service, run in a process of its own by the test below.
+#[tokio::test]
+#[ignore = "run in a child process by the test of the member names"]
+async fn live_n1_instance() -> Outcome {
+    let (Some(url), Ok(key)) = (live::url("REDIS_84_TEST_URL"), env::var(INSTANCE)) else {
+        return Ok(());
+    };
+    let broker = through(&url).await?;
+    abandon(&broker, reliable(&key)).await?;
+    broker.shutdown().await?;
+    Ok(())
+}
+
+/// Two processes each claim an equal payload first. What tells their members apart, the process
+/// id aside, has to differ: in containers each of them is process 1.
+#[tokio::test]
+async fn live_n1_two_instances_name_their_claims_apart() -> Outcome {
+    let key = "sweeps.n1.names";
+    let Some((_, admin, [_, _, claims])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    for _ in 0..2 {
+        push(&admin, key, b"same").await?;
+    }
+    for _ in 0..2 {
+        let status = Command::new(env::current_exe()?)
+            .args(["sweeps::live_n1_instance", "--exact", "--ignored"])
+            .env(INSTANCE, key)
+            .output()?
+            .status;
+        assert!(status.success());
+    }
+    let members: Vec<Value> = pool
+        .zrange(&claims, 0, -1, None, false, None, false)
+        .await?;
+    let members: Vec<_> = members
+        .iter()
+        .map(|m| m.as_bytes().expect("bytes"))
+        .collect();
+    assert_eq!(members.len(), 2);
+    assert_ne!(
+        members[0][4..],
+        members[1][4..],
+        "only the process id tells the two claims apart"
+    );
+    admin.shutdown().await?;
+    Ok(())
+}
+
+/// Two instances hold equal payloads; one acknowledges, the other dies. With `shared` both claims
+/// go by one member, as two processes of the same id write it.
+async fn a_claim_survives_the_ack_of_its_twin(key: &str, shared: bool) -> Outcome {
+    let Some((_, admin, [queue, processing, claims])) = list_admin(key).await? else {
+        return Ok(());
+    };
+    let pool = admin.pool_handle()?;
+    push(&admin, key, b"same").await?;
+    let mut survivor = admin.subscribe_list(reliable(key)).await?;
+    let mut stream = Box::pin(survivor.stream());
+    let held = timeout(DUE, stream.next()).await?.expect("open")?;
+    // The claim of the other instance: its move, then the member it tracks it by.
+    push(&admin, key, b"same").await?;
+    let _: Value = pool
+        .lmove(
+            &queue,
+            &processing,
+            fred::types::lists::LMoveDirection::Right,
+            fred::types::lists::LMoveDirection::Left,
+        )
+        .await?;
+    let members: Vec<Value> = pool
+        .zrange(&claims, 0, -1, None, false, None, false)
+        .await?;
+    let mut twin = members[0].as_bytes().expect("bytes").to_vec();
+    if !shared {
+        twin[3] ^= 1;
+    }
+    let _: i64 = pool
+        .zadd(
+            &claims,
+            None,
+            None,
+            false,
+            false,
+            (0.0, Value::Bytes(twin.into())),
+        )
+        .await?;
+    held.ack().await?;
+    drop(stream);
+    let back = recovered(&admin, reliable(key)).await?;
+    assert_eq!(
+        back,
+        [b"same".to_vec()],
+        "queue {}, processing {}, claims {}",
+        llen(&pool, &queue).await,
+        llen(&pool, &processing).await,
+        zcard(&pool, &claims).await,
+    );
+    admin.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_n1_an_ack_leaves_a_twin_claim_control() -> Outcome {
+    a_claim_survives_the_ack_of_its_twin("sweeps.n1.apart", false).await
+}
+
+#[tokio::test]
+async fn live_n1_an_ack_leaves_a_twin_claim_of_one_name() -> Outcome {
+    a_claim_survives_the_ack_of_its_twin("sweeps.n1.shared", true).await
 }
 
 /// Every command a list subscription with recovery sends in the releases without the comparison,

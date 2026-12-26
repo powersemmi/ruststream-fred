@@ -14,16 +14,18 @@
 //! entry that has no member: one whose consumer stopped between the move and the `ZADD`, or whose
 //! set expired.
 //!
-//! Each claim is a distinct ZSET member (a process id plus a per-process counter prefix the raw
-//! value), so two in-flight entries with byte-identical values are tracked and recovered separately
-//! rather than collapsing into one. Recovery is at-least-once: if `min_idle` is shorter than a
-//! legitimate handler runtime, a still-running entry can be recovered and reprocessed, so set it
-//! above the longest handler runtime, exactly as for the Streams reclaim path.
+//! Each claim is a distinct ZSET member (a random number of the process plus a counter prefix the
+//! raw value), so two in-flight entries with byte-identical values are tracked and recovered
+//! separately rather than collapsing into one, whichever instances claimed them. Recovery is
+//! at-least-once: if `min_idle` is shorter than a legitimate handler runtime, a still-running entry
+//! can be recovered and reprocessed, so set it above the longest handler runtime, exactly as for the
+//! Streams reclaim path.
 //!
 //! Streams remain the recommended durable path; this is the lightweight upgrade for reliable lists.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -52,7 +54,9 @@ const MARKS_PER_COMMAND: usize = 128;
 /// The next comparison waits this many times what the last one took, so that a very long processing
 /// list takes no more than this share of the subscription's time.
 const COMPARE_SHARE: u32 = 20;
-/// Length of the per-claim uniqueness salt: a 4-byte process id plus an 8-byte counter.
+/// Length of the per-claim uniqueness salt. A release that salted with a 4-byte process id and an
+/// 8-byte counter used the same length, so the instances of a rolling update read each other's
+/// members.
 const SALT_LEN: usize = 12;
 
 /// Resolved recovery settings a reliable-list subscriber and its ack handles carry. Cheap to clone.
@@ -95,14 +99,21 @@ fn ttl_millis(ttl: Duration) -> i64 {
     i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX).max(1)
 }
 
-/// Builds a unique ZSET member for a claim: a process id plus a per-process counter, then the raw
-/// list value. The salt keeps two byte-identical values from collapsing into a single member.
+/// Builds a unique ZSET member for a claim: the salt, then the raw list value. The salt keeps two
+/// byte-identical values from collapsing into a single member.
 fn claim_member(value: &[u8]) -> Vec<u8> {
+    // The process starts counting at a random 96-bit number. A process id tells nothing apart
+    // where every instance is process 1 of its container, and `RandomState` is seeded by the
+    // system.
+    static START: LazyLock<u128> = LazyLock::new(|| {
+        let half = |part: u64| u128::from(RandomState::new().hash_one(part));
+        half(0) << 64 | half(1)
+    });
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let salt = START.wrapping_add(u128::from(n)).to_be_bytes();
     let mut buf = Vec::with_capacity(SALT_LEN + value.len());
-    buf.extend_from_slice(&std::process::id().to_be_bytes());
-    buf.extend_from_slice(&n.to_be_bytes());
+    buf.extend_from_slice(&salt[salt.len() - SALT_LEN..]);
     buf.extend_from_slice(value);
     buf
 }
