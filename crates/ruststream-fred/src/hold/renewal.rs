@@ -100,10 +100,10 @@ pub(super) struct Answers {
 }
 
 impl Answers {
-    /// Notes an entry's error. `error` holds the last one only, so one that keeps the client is
-    /// remembered apart.
-    fn fail(&mut self, error: FredError) {
-        self.keep |= keeps_client(&error);
+    /// Notes an entry's error, and whether it keeps the client. `error` holds the last one only, so
+    /// one that keeps the client is remembered apart.
+    fn fail(&mut self, error: FredError, keep: bool) {
+        self.keep |= keep;
         self.error = Some(error);
     }
 }
@@ -218,11 +218,11 @@ impl Hold {
             if open.is_empty() || (attempt > 0 && deadline <= now) {
                 break;
             }
-            // After a timeout a claim may still be on its way, and a repeat on another connection
+            // A claim that timed out may still be on its way, and a repeat on another connection
             // would overtake it and take back an entry that fell due and was claimed in between;
-            // after a redirect this client is the one that has the new slot map. Any other error
-            // leaves nothing queued here, and a connection that broke under the claim may still
-            // report itself connected.
+            // after a redirect this client is the one that has the new slot map. A question that
+            // timed out only reads, so its repeat may overtake it. Any other error leaves nothing
+            // queued here. A connection that broke may still report itself connected.
             if attempt > 0 {
                 let pool = self.connection.pool().clients();
                 client = repeat_on(
@@ -292,7 +292,10 @@ impl Hold {
                     }
                     _ => answers.each[entry] = Answer::Gone,
                 },
-                Err(err) => answers.fail(err),
+                Err(err) => {
+                    let keep = redirect::refused(&err);
+                    answers.fail(err, keep);
+                }
             }
         }
         ours
@@ -336,7 +339,10 @@ impl Hold {
                     answers.each[entry] = Answer::Held;
                     renewals[entry].idle = aimed(renewals[entry].idle);
                 }
-                Err(err) => answers.fail(err),
+                Err(err) => {
+                    let keep = claim_keeps_client(&err);
+                    answers.fail(err, keep);
+                }
             }
         }
     }
@@ -432,8 +438,8 @@ impl Hold {
     }
 }
 
-/// Whether `err` keeps the repeat on the client that got it.
-fn keeps_client(err: &FredError) -> bool {
+/// Whether `err`, a claim's, keeps the repeat on the client that got it.
+fn claim_keeps_client(err: &FredError) -> bool {
     *err.kind() == ErrorKind::Timeout || redirect::refused(err)
 }
 
@@ -495,15 +501,15 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_and_a_redirect_keep_the_client() {
+    fn a_claims_timeout_and_a_redirect_keep_the_client() {
         let timeout = FredError::new(ErrorKind::Timeout, "Request timed out.");
         let redirect = FredError::new(ErrorKind::Routing, "Too many redirections.");
-        assert!(keeps_client(&timeout));
-        assert!(keeps_client(&redirect));
+        assert!(claim_keeps_client(&timeout));
+        assert!(claim_keeps_client(&redirect));
     }
 
     #[test]
-    fn any_other_error_lets_the_client_go() {
+    fn any_other_error_of_a_claim_lets_the_client_go() {
         for (kind, details) in [
             (ErrorKind::IO, "Connection closed."),
             (ErrorKind::Unknown, "Failed to route command."),
@@ -511,7 +517,7 @@ mod tests {
             (ErrorKind::Unknown, "ERR unknown command"),
         ] {
             let error = FredError::new(kind, details);
-            assert!(!keeps_client(&error), "{error:?}");
+            assert!(!claim_keeps_client(&error), "{error:?}");
         }
     }
 }

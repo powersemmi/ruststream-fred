@@ -312,6 +312,33 @@ async fn live_a_repeat_does_not_overtake_a_claim_held_up() -> Result<(), Box<dyn
     a.stop().await
 }
 
+/// The settlement's question is held up on one connection while the others are free. It only reads,
+/// so the repeat may overtake it: it goes through on another client of the pool and the entry is
+/// claimed at its delay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_a_question_held_up_is_repeated_on_another_connection() -> Result<(), Box<dyn Error>> {
+    let Some(url) = live::url("REDIS_84_TEST_URL") else {
+        return Ok(());
+    };
+    let key = "hold.live.question";
+    let delay = PERIOD * 2;
+    let mut a = Instance::start(Way::Commands, &url, key).await?;
+    publish(&a.direct, key, 1).await?;
+    let mut stream = Box::pin(a.subscriber.stream());
+    let message = timeout(LONG, stream.next()).await?.expect("delivery")?;
+    let id = message.id().expect("an id").to_owned();
+    a.proxy.stall_one(Some("XPENDING"));
+    let asked = Instant::now();
+    message.nack_after(delay).await?;
+    until(async || claim_as_other(&a.direct, key, IDLE, &id).await).await;
+    let waited = asked.elapsed();
+    assert!(waited + Duration::from_millis(50) >= delay, "{waited:?}");
+    assert!(waited < delay + SLACK, "{waited:?}");
+    a.proxy.stall_one(None);
+    drop(stream);
+    a.stop().await
+}
+
 /// The connection breaks under the claim of a settlement, which fails at once while its client
 /// still says it is connected. The repeat goes through on another client of the pool and the entry
 /// is claimed at its delay.
