@@ -578,6 +578,45 @@ async fn live_a_script_held_up_is_repeated_and_keeps_the_delay() -> Result<(), B
     a.stop().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_a_question_held_up_keeps_a_delay_of_min_idle() -> Result<(), Box<dyn Error>> {
+    a_first_attempt_held_up_at_a_delay_of_min_idle(Way::Commands, "XPENDING").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_a_script_held_up_keeps_a_delay_of_min_idle() -> Result<(), Box<dyn Error>> {
+    a_first_attempt_held_up_at_a_delay_of_min_idle(Way::VerifyOwner, "EVALSHA").await
+}
+
+/// A delay of exactly `min_idle` leaves no idle time to set at the start, and nothing renews the
+/// entry later: the repeat still has to add the time the first attempt took.
+async fn a_first_attempt_held_up_at_a_delay_of_min_idle(
+    way: Way,
+    first: &'static str,
+) -> Result<(), Box<dyn Error>> {
+    let Some(url) = live::url("REDIS_84_TEST_URL") else {
+        return Ok(());
+    };
+    let key = "hold.live.held.min.idle";
+    let mut a = Instance::start(way, &url, key).await?;
+    publish(&a.direct, key, 1).await?;
+    let mut stream = Box::pin(a.subscriber.stream());
+    let message = timeout(LONG, stream.next()).await?.expect("delivery")?;
+    let id = message.id().expect("an id").to_owned();
+    a.proxy.stall_one(Some(first));
+    let asked = Instant::now();
+    message.nack_after(IDLE).await?;
+    assert!(asked.elapsed() >= PERIOD / 2, "nothing was held up");
+    until(async || claim_as_other(&a.direct, key, IDLE, &id).await).await;
+    let waited = asked.elapsed();
+    assert!(waited + Duration::from_millis(50) >= IDLE, "{waited:?}");
+    assert!(waited < IDLE + SLACK, "{waited:?}");
+    // The stalled connection would never answer the shutdown.
+    a.proxy.stall_one(None);
+    drop(stream);
+    a.stop().await
+}
+
 /// The same on a `reclaim` subscription, whose own reader sleeps until the entry is readable: it
 /// counts from the idle time the repeat set, not from the one the first attempt was to set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
