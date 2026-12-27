@@ -16,6 +16,10 @@ An extension that arrives late leaves alone an entry that another instance has b
 Another instance still claims an entry whose extension came too late, once it has been idle `min_idle`.
 It then handles the message before the delay is up, and the first instance logs a warning that the entry is no longer its consumer's.
 
+A connection that breaks or stalls under the step does not fail the retry while another connection of the pool is up: the step runs again there, at once after a break and after a third of `min_idle` for a stall.
+A held-up run that reaches the server after all can make the retry later by as long as it was held up.
+On a `reclaim` subscription that can add up to one [`block`](../subscriptions/block.md), because its reader does not learn of the new time.
+
 ## Rights
 
 The step is a server-side script.
