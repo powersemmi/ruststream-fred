@@ -60,7 +60,7 @@ if not may('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, '0-0') then return 'XCLAIM' e
 return ''
 ";
 
-/// How many times a renewal by commands asks and then claims.
+/// How many times a renewal is tried: by commands it asks and then claims, by script it runs it.
 const ATTEMPTS: usize = 2;
 
 /// The error of a command that was not sent, because its deadline had passed.
@@ -79,7 +79,7 @@ pub(super) struct Renewal {
     pub(super) id: String,
     pub(super) count: u64,
     /// The idle time to set. Zero starts it over. A value above zero aims at a due time, so a
-    /// renewal by commands adds what passed before it was sent, and leaves here what it sent.
+    /// renewal adds what passed before it was sent, and leaves here what it sent.
     pub(super) idle: Duration,
 }
 
@@ -182,7 +182,7 @@ impl Way {
 impl Hold {
     /// Renews `renewals`, whose idle times were computed at `at`.
     ///
-    /// By commands, `until` bounds both attempts together; without it each attempt has a
+    /// `until` bounds both attempts together; without it each attempt has a
     /// [`period`](Self::period) of its own.
     pub(super) async fn renew(
         &self,
@@ -192,7 +192,7 @@ impl Hold {
     ) -> Answers {
         match &self.way {
             Way::Commands => self.ask_then_claim(renewals, at, until).await,
-            Way::Script { sha } => self.run_script(sha, renewals).await,
+            Way::Script { sha } => self.run_script(sha, renewals, at, until).await,
         }
     }
 
@@ -316,7 +316,6 @@ impl Hold {
         answers: &mut Answers,
     ) {
         let late = at.elapsed();
-        let aimed = |idle: Duration| if idle.is_zero() { idle } else { idle + late };
         let commands = ours.iter().map(|&(entry, seen)| {
             let renewal = &renewals[entry];
             vec![
@@ -326,7 +325,7 @@ impl Hold {
                 seen.to_string(),
                 renewal.id.clone(),
                 "IDLE".to_owned(),
-                aimed(renewal.idle).as_millis().to_string(),
+                aimed(renewal.idle, late).as_millis().to_string(),
                 "JUSTID".to_owned(),
             ]
         });
@@ -340,7 +339,7 @@ impl Hold {
                 Ok(ids) if ids.is_empty() => answers.each[entry] = Answer::Gone,
                 Ok(_) => {
                     answers.each[entry] = Answer::Held;
-                    renewals[entry].idle = aimed(renewals[entry].idle);
+                    renewals[entry].idle = aimed(renewals[entry].idle, late);
                 }
                 Err(err) => {
                     let keep = claim_keeps_client(&err);
@@ -383,59 +382,122 @@ impl Hold {
         .await
     }
 
-    async fn run_script(&self, sha: &str, renewals: &[Renewal]) -> Answers {
-        let mut args = vec![
-            "1".to_owned(),
-            self.key.to_string(),
-            self.group.to_string(),
-            self.consumer.clone(),
-        ];
-        for renewal in renewals {
-            args.push(renewal.id.clone());
-            args.push(renewal.count.to_string());
-            args.push(renewal.idle.as_millis().to_string());
-        }
-        let options = Options {
-            timeout: Some(self.period()),
-            ..Options::default()
+    /// Runs [`RENEW_SCRIPT`], and again on another client when the first run gets no answer.
+    /// Unlike a claim, a run held up is safe to overtake: the script itself checks the consumer
+    /// and the delivery count.
+    async fn run_script(
+        &self,
+        sha: &str,
+        renewals: &mut [Renewal],
+        at: Instant,
+        until: Option<Instant>,
+    ) -> Answers {
+        let mut answers = Answers {
+            each: vec![Answer::Failed; renewals.len()],
+            error: None,
+            keep: false,
         };
-        let client = pick(self.connection.pool()).with_options(&options);
-        let send = |name: &'static str, script: &str| {
-            let mut all = vec![script.to_owned()];
-            all.extend_from_slice(&args);
-            let command = CustomCommand::new_static(name, ClusterHash::Custom(self.slot), false);
-            client.custom::<Vec<String>, String>(command, all)
-        };
-        let held = match redirect::once(|| send("EVALSHA", sha)).await {
-            // The node that serves the key now never had the script; `EVAL` leaves it there.
-            Err(err) if err.details().starts_with("NOSCRIPT") => {
-                redirect::once(|| send("EVAL", RENEW_SCRIPT)).await
+        let mut client = pick(self.connection.pool());
+        for attempt in 0..ATTEMPTS {
+            let now = Instant::now();
+            let deadline = until.unwrap_or_else(|| now + self.period());
+            if attempt > 0 {
+                if deadline <= now {
+                    break;
+                }
+                let pool = self.connection.pool().clients();
+                client = repeat_on(
+                    pool,
+                    client,
+                    mem::take(&mut answers.keep),
+                    Client::is_connected,
+                );
             }
-            other => other,
-        };
-        match held {
-            Ok(held) => {
-                let held: HashSet<String> = held.into_iter().collect();
-                let each = renewals.iter().map(|renewal| {
-                    if held.contains(&renewal.id) {
-                        Answer::Held
-                    } else {
-                        Answer::Gone
+            let late = at.elapsed();
+            let mut args = vec![
+                "1".to_owned(),
+                self.key.to_string(),
+                self.group.to_string(),
+                self.consumer.clone(),
+            ];
+            for renewal in renewals.iter() {
+                args.push(renewal.id.clone());
+                args.push(renewal.count.to_string());
+                args.push(aimed(renewal.idle, late).as_millis().to_string());
+            }
+            // The repeat may meet a connection that broke with the first and has not noticed. No
+            // other one follows it, so its client keeps it for the reconnect.
+            let max_attempts = (attempt + 1 < ATTEMPTS).then_some(1);
+            let run = |name, script| self.eval(client, name, script, &args, deadline, max_attempts);
+            let held = match redirect::once(|| run("EVALSHA", sha)).await {
+                // The node that serves the key now never had the script; `EVAL` leaves it there.
+                Err(err) if err.details().starts_with("NOSCRIPT") => {
+                    redirect::once(|| run("EVAL", RENEW_SCRIPT)).await
+                }
+                other => other,
+            };
+            match held {
+                Ok(held) => {
+                    let held: HashSet<String> = held.into_iter().collect();
+                    for (renewal, answer) in renewals.iter_mut().zip(&mut answers.each) {
+                        *answer = if held.contains(&renewal.id) {
+                            renewal.idle = aimed(renewal.idle, late);
+                            Answer::Held
+                        } else {
+                            Answer::Gone
+                        };
                     }
-                });
-                Answers {
-                    each: each.collect(),
-                    error: None,
-                    keep: false,
+                    answers.error = None;
+                    break;
+                }
+                Err(err) if refused_for_rights(&err) => {
+                    answers.fail(err, false);
+                    break;
+                }
+                Err(err) => {
+                    let keep = redirect::refused(&err);
+                    answers.fail(err, keep);
                 }
             }
-            Err(err) => Answers {
-                each: vec![Answer::Failed; renewals.len()],
-                error: Some(err),
-                keep: false,
-            },
         }
+        answers
     }
+
+    /// Sends one run of the renewal script, `script` being its text or its hash as `name` asks.
+    ///
+    /// With `max_attempts` of one, a connection that breaks under it fails it at once: a client
+    /// that kept it for its own reconnect would leave the repeat no time. A run sent again is safe,
+    /// see [`RENEW_SCRIPT`].
+    async fn eval(
+        &self,
+        client: &Client,
+        name: &'static str,
+        script: &str,
+        args: &[String],
+        deadline: Instant,
+        max_attempts: Option<u32>,
+    ) -> Result<Vec<String>, FredError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // `fred` takes a timeout of zero for none at all.
+        if left.is_zero() {
+            return Err(FredError::new(ErrorKind::Timeout, NO_TIME_LEFT));
+        }
+        let options = Options {
+            timeout: Some(left),
+            max_attempts,
+            ..Options::default()
+        };
+        let mut all = vec![script.to_owned()];
+        all.extend_from_slice(args);
+        let command = CustomCommand::new_static(name, ClusterHash::Custom(self.slot), false);
+        client.with_options(&options).custom(command, all).await
+    }
+}
+
+/// The idle time to set `late` after it was computed: zero starts the idle time over, and a value
+/// above zero aims at a due time.
+fn aimed(idle: Duration, late: Duration) -> Duration {
+    if idle.is_zero() { idle } else { idle + late }
 }
 
 /// Whether `err`, a claim's, keeps the repeat on the client that got it. A claim that was not sent
@@ -477,6 +539,15 @@ mod tests {
     fn after(failed: usize, keep: bool, connected: [bool; 3]) -> usize {
         let pool = [0, 1, 2];
         *repeat_on(&pool, &pool[failed], keep, |&client| connected[client])
+    }
+
+    #[test]
+    fn an_idle_time_sent_late_still_aims_at_the_due_time() {
+        let late = Duration::from_millis(300);
+        let second = Duration::from_secs(1);
+        assert_eq!(aimed(second, late), Duration::from_millis(1300));
+        // Zero starts the idle time over whenever it is sent.
+        assert_eq!(aimed(Duration::ZERO, late), Duration::ZERO);
     }
 
     #[test]

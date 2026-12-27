@@ -30,12 +30,14 @@ struct Links {
     stalled_once: Arc<watch::Sender<Option<Once>>>,
     /// How many of each [`COUNTED`] command clients sent through.
     sent: Arc<Sent>,
+    /// How many replies came back for each [`COUNTED`] command.
+    answered: Sent,
     /// The command whose replies wait in the proxy, if any.
     held_replies: watch::Sender<Option<&'static str>>,
     /// The command whose next reply is the last thing its connection carries, if any.
     last_reply: Mutex<Option<&'static str>>,
-    /// The command whose next request ends its connection instead of passing, if any.
-    last_request: Mutex<Option<&'static str>>,
+    /// The command whose next requests end their connections instead of passing, and how many.
+    last_request: Mutex<Option<(&'static str, usize)>>,
 }
 
 /// A command held back on one connection only.
@@ -135,10 +137,16 @@ impl Direction {
                 chunk.clone_into(&mut last.lock().expect("last request"));
                 commands.pass(chunk).await && !links.cuts(last)
             }
-            Self::Replies(last, held, _) => held
-                .wait_for(|held| held.is_none_or(|command| !names(last, command)))
-                .await
-                .is_ok(),
+            Self::Replies(last, held, links) => {
+                for (answered, command) in links.answered.iter().zip(COUNTED) {
+                    if names(last, command) {
+                        answered.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                held.wait_for(|held| held.is_none_or(|command| !names(last, command)))
+                    .await
+                    .is_ok()
+            }
         }
     }
 
@@ -163,16 +171,17 @@ impl Direction {
 impl Links {
     /// Whether `request` is the one to end its connection on; new ones are then refused.
     fn cuts(&self, request: &Request) -> bool {
-        let cuts = self
-            .last_request
-            .lock()
-            .expect("last request command")
-            .take_if(|command| names(request, command))
-            .is_some();
-        if cuts {
-            self.refusing.store(true, Ordering::SeqCst);
+        let mut last = self.last_request.lock().expect("last request command");
+        let Some((command, left)) = *last else {
+            return false;
+        };
+        if !names(request, command) {
+            return false;
         }
-        cuts
+        *last = (left > 1).then(|| (command, left - 1));
+        drop(last);
+        self.refusing.store(true, Ordering::SeqCst);
+        true
     }
 }
 
@@ -257,6 +266,12 @@ impl Proxy {
         self.links.sent[counted(command)].load(Ordering::SeqCst)
     }
 
+    /// How many replies to `command` the server sent back so far: a command held back has one
+    /// only once it is let through and the server ran it.
+    pub(crate) fn answered(&self, command: &str) -> usize {
+        self.links.answered[counted(command)].load(Ordering::SeqCst)
+    }
+
     /// Holds back everything on the way in either direction, or lets it through again.
     pub(crate) fn stall(&self, stalled: bool) {
         self.links.stalled.send_replace(stalled);
@@ -309,11 +324,16 @@ impl Proxy {
     /// Closes one connection when the next `command` arrives on it, which the server never gets,
     /// and refuses new ones until [`accept`](Self::accept).
     pub(crate) fn cut_at_request(&self, command: &'static str) {
+        self.cut_at_requests(command, 1);
+    }
+
+    /// As [`cut_at_request`](Self::cut_at_request), for each of the next `times` `command`s.
+    pub(crate) fn cut_at_requests(&self, command: &'static str, times: usize) {
         *self
             .links
             .last_request
             .lock()
-            .expect("last request command") = Some(command);
+            .expect("last request command") = Some((command, times));
     }
 
     /// Accepts new connections again.

@@ -477,6 +477,177 @@ async fn live_a_claim_given_up_on_is_not_sent_after_the_reconnect() -> Result<()
     a.stop().await
 }
 
+/// The connection breaks as the settlement's script is sent: it goes through on another client of
+/// the pool at once, the entry comes back at its delay, and the lost script is not sent any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_a_script_lost_with_its_connection_is_repeated_on_another()
+-> Result<(), Box<dyn Error>> {
+    let Some(url) = live::url("REDIS_84_TEST_URL") else {
+        return Ok(());
+    };
+    let key = "hold.live.lost.script";
+    let mut a = Instance::start(Way::VerifyOwner, &url, key).await?;
+    publish(&a.direct, key, 1).await?;
+    let mut stream = Box::pin(a.subscriber.stream());
+    let message = timeout(LONG, stream.next()).await?.expect("delivery")?;
+    let id = message.id().expect("an id").to_owned();
+    let sent_before = a.proxy.sent("EVALSHA");
+    a.proxy.cut_at_request("EVALSHA");
+    let asked = Instant::now();
+    message.nack_after(PERIOD / 2).await?;
+    assert!(asked.elapsed() < PERIOD, "{:?}", asked.elapsed());
+    assert_eq!(a.proxy.sent("EVALSHA"), sent_before + 2, "run again");
+    until(async || claim_as_other(&a.direct, key, IDLE, &id).await).await;
+    let waited = asked.elapsed();
+    assert!(
+        waited + Duration::from_millis(50) >= PERIOD / 2,
+        "{waited:?}"
+    );
+    assert!(waited < PERIOD / 2 + SLACK, "{waited:?}");
+
+    let accepted = a.proxy.accepted();
+    a.proxy.accept();
+    until(async || a.proxy.accepted() > accepted).await;
+    sleep(SLACK).await;
+    assert_eq!(a.proxy.sent("EVALSHA"), sent_before + 2, "sent once more");
+    drop(stream);
+    a.stop().await
+}
+
+/// The server drops every connection, and the repeat goes to one that has not noticed yet: it waits
+/// for the reconnect instead of failing the settlement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_a_script_whose_repeat_loses_its_connection_too_waits_for_the_reconnect()
+-> Result<(), Box<dyn Error>> {
+    let Some(url) = live::url("REDIS_84_TEST_URL") else {
+        return Ok(());
+    };
+    let key = "hold.live.lost.repeat";
+    let mut a = Instance::start(Way::VerifyOwner, &url, key).await?;
+    publish(&a.direct, key, 1).await?;
+    let mut stream = Box::pin(a.subscriber.stream());
+    let message = timeout(LONG, stream.next()).await?.expect("delivery")?;
+    let id = message.id().expect("an id").to_owned();
+    let sent_before = a.proxy.sent("EVALSHA");
+    a.proxy.cut_at_requests("EVALSHA", 2);
+    let delay = PERIOD * 2;
+    let asked = Instant::now();
+    let (settled, ()) = tokio::join!(message.nack_after(delay), async {
+        until(async || a.proxy.sent("EVALSHA") >= sent_before + 2).await;
+        a.proxy.accept();
+    });
+    settled?;
+    assert_eq!(a.proxy.sent("EVALSHA"), sent_before + 3, "sent once more");
+    until(async || claim_as_other(&a.direct, key, IDLE, &id).await).await;
+    let waited = asked.elapsed();
+    assert!(waited + Duration::from_millis(50) >= delay, "{waited:?}");
+    // Later than asked by the reconnect at most, which the repeat had one period for.
+    assert!(waited < delay + PERIOD, "{waited:?}");
+    drop(stream);
+    a.stop().await
+}
+
+/// The connection answers nothing to the settlement's script: it is run again on another client
+/// while the settlement still has time, and the entry is due when it was asked to be, the time the
+/// first attempt took included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_a_script_held_up_is_repeated_and_keeps_the_delay() -> Result<(), Box<dyn Error>> {
+    let Some(url) = live::url("REDIS_84_TEST_URL") else {
+        return Ok(());
+    };
+    let key = "hold.live.held.script";
+    let mut a = Instance::start(Way::VerifyOwner, &url, key).await?;
+    publish(&a.direct, key, 1).await?;
+    let mut stream = Box::pin(a.subscriber.stream());
+    let message = timeout(LONG, stream.next()).await?.expect("delivery")?;
+    let id = message.id().expect("an id").to_owned();
+    let sent_before = a.proxy.sent("EVALSHA");
+    a.proxy.stall_one(Some("EVALSHA"));
+    // Longer than one attempt takes, so a repeat that sets the same idle time again is late.
+    let delay = PERIOD * 2;
+    let asked = Instant::now();
+    message.nack_after(delay).await?;
+    assert_eq!(a.proxy.sent("EVALSHA"), sent_before + 2, "run again");
+    until(async || claim_as_other(&a.direct, key, IDLE, &id).await).await;
+    let waited = asked.elapsed();
+    assert!(waited + Duration::from_millis(50) >= delay, "{waited:?}");
+    assert!(waited < delay + SLACK, "{waited:?}");
+    // The stalled connection would never answer the shutdown.
+    a.proxy.stall_one(None);
+    drop(stream);
+    a.stop().await
+}
+
+/// The same on a `reclaim` subscription, whose own reader sleeps until the entry is readable: it
+/// counts from the idle time the repeat set, not from the one the first attempt was to set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_a_script_held_up_wakes_a_reclaiming_reader_in_time() -> Result<(), Box<dyn Error>> {
+    let Some(url) = live::url("REDIS_84_TEST_URL") else {
+        return Ok(());
+    };
+    let key = "hold.live.held.reclaim";
+    let direct = fresh(&url, key).await?;
+    let proxy = Proxy::start(&url).await;
+    let broker = connect(&proxy.url()).await?;
+    let source = RedisStream::reclaim(key, IDLE)
+        .group("workers")
+        .consumer("a")
+        .block(LONG * 4)
+        .verify_owner();
+    let mut subscriber = broker.subscribe(source).await?;
+    publish(&direct, key, 1).await?;
+    move_back_and_read(&direct, key).await?;
+    // The first sweep takes the entry, and an empty one would sleep out the block.
+    sleep(IDLE).await;
+    let mut stream = Box::pin(subscriber.stream());
+    let message = timeout(LONG, stream.next()).await?.expect("delivery")?;
+    proxy.stall_one(Some("EVALSHA"));
+    let delay = PERIOD * 2;
+    let asked = Instant::now();
+    message.nack_after(delay).await?;
+    let again = timeout(LONG, stream.next()).await?.expect("redelivery")?;
+    let waited = asked.elapsed();
+    assert!(waited + Duration::from_millis(50) >= delay, "{waited:?}");
+    assert!(waited < delay + SLACK, "{waited:?}");
+    proxy.stall_one(None);
+    again.ack().await?;
+    drop(stream);
+    drop(subscriber);
+    broker.shutdown().await?;
+    direct.shutdown().await?;
+    Ok(())
+}
+
+/// Another consumer takes the entry while the settlement's first script is still on its way. The
+/// repeat leaves it there, and so does the first script once it arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_a_script_arriving_late_leaves_a_taken_entry_alone() -> Result<(), Box<dyn Error>> {
+    let Some(url) = live::url("REDIS_84_TEST_URL") else {
+        return Ok(());
+    };
+    let key = "hold.live.late.script";
+    let mut a = Instance::start(Way::VerifyOwner, &url, key).await?;
+    publish(&a.direct, key, 1).await?;
+    let mut stream = Box::pin(a.subscriber.stream());
+    let message = timeout(LONG, stream.next()).await?.expect("delivery")?;
+    let id = message.id().expect("an id").to_owned();
+    let sent_before = a.proxy.sent("EVALSHA");
+    a.proxy.stall_one(Some("EVALSHA"));
+    let (settled, taken) = tokio::join!(message.nack_after(PERIOD * 2), async {
+        until(async || a.proxy.sent("EVALSHA") > sent_before).await;
+        claim_as_other(&a.direct, key, Duration::ZERO, &id).await
+    });
+    assert!(taken, "the other consumer takes it");
+    settled?;
+    let answered_before = a.proxy.answered("EVALSHA");
+    a.proxy.stall_one(None);
+    until(async || a.proxy.answered("EVALSHA") > answered_before).await;
+    let rows = pending(&a.direct, key).await?;
+    assert_eq!(rows[0].1, "other", "{rows:?}");
+    drop(stream);
+    a.stop().await
+}
+
 /// How the reply to a claim is lost.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Loss {
