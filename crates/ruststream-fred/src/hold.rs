@@ -145,6 +145,19 @@ pub(crate) fn due_after(delay: Duration) -> Instant {
     now.checked_add(delay).unwrap_or_else(|| now + FAR)
 }
 
+/// The idle time to set on an entry due in `left`: zero, which starts it over, while it takes
+/// another renewal, else what makes it fall due by itself.
+///
+/// The latter is never zero, not even with all of `min_idle` left: a renewal sent late adds the
+/// time lost to it, and to a zero it adds nothing. The nanosecond is gone from what is sent.
+fn idle_before(left: Duration, min_idle: Duration) -> Duration {
+    if left > min_idle {
+        Duration::ZERO
+    } else {
+        min_idle.saturating_sub(left).max(Duration::from_nanos(1))
+    }
+}
+
 /// Ends the renewals when the subscription is dropped: what is held comes back after `min_idle`.
 pub(crate) struct HoldGuard(pub(crate) Arc<Hold>);
 
@@ -286,7 +299,7 @@ impl Hold {
     ) -> Result<bool, AckError> {
         let due = due_after(delay);
         // A delay within `min_idle` is one command: the entry falls due by itself.
-        let idle = self.min_idle.saturating_sub(delay);
+        let idle = idle_before(delay, self.min_idle);
         match self.settle(id, count, idle).await? {
             Claim::Ours(sent) => self.keep(id.to_owned(), count, due, delay, sent),
             Claim::Gone => {}
@@ -316,8 +329,7 @@ impl Hold {
                     id: retry.id.clone(),
                     count: retry.count,
                     idle: retry.due.map_or(self.min_idle, |due| {
-                        self.min_idle
-                            .saturating_sub(due.saturating_duration_since(now))
+                        idle_before(due.saturating_duration_since(now), self.min_idle)
                     }),
                 })
                 .collect();
@@ -639,13 +651,8 @@ impl State {
                 Renewal {
                     id: id.clone(),
                     count: held.count,
-                    // Zero keeps the entry; anything else is its last renewal, aligned so that it
-                    // falls due by itself.
-                    idle: if left > min_idle {
-                        Duration::ZERO
-                    } else {
-                        min_idle.saturating_sub(left).max(Duration::from_millis(1))
-                    },
+                    // Zero keeps the entry; anything else is its last renewal.
+                    idle: idle_before(left, min_idle),
                 }
             })
             .collect()
