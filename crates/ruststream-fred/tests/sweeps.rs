@@ -9,18 +9,20 @@
 #![cfg(feature = "testing")]
 
 use std::collections::BTreeSet;
+use std::convert::Infallible;
 use std::env;
 use std::error::Error;
 use std::pin::pin;
 use std::process::Command;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fred::clients::Pool;
 use fred::interfaces::{
     ClientLike, KeysInterface, ListInterface, SortedSetsInterface, StreamsInterface,
 };
-use fred::types::Value;
 use fred::types::config::{Config, ConnectionConfig, ReconnectPolicy};
+use fred::types::{SetOptions, Value};
 use futures::{Stream, StreamExt};
 use ruststream::runtime::App;
 use ruststream::testing::TestApp;
@@ -28,7 +30,7 @@ use ruststream::{Broker, ConnectedBroker, OutgoingMessage, Publisher, Settle, Su
 use ruststream_fred::pipeline::RedisPipelineSteps;
 use ruststream_fred::stream::prelude::*;
 use ruststream_fred::{
-    ConnectedRedisBroker, DelayedRetry, RedisBroker, RedisList, RedisListPublish,
+    ConnectedRedisBroker, DelayedRetry, RedisBroker, RedisList, RedisListPublish, RedisPublisher,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout};
@@ -47,6 +49,8 @@ const AGED: Duration = Duration::from_millis(1300);
 const BLOCK: Duration = Duration::from_millis(100);
 /// How long a delivery that is due is waited for.
 const DUE: Duration = Duration::from_secs(3);
+/// The limit on a wait for a state: long enough for any machine, and no test ends by it.
+const LIMIT: Duration = Duration::from_secs(30);
 /// How long an entry without a claim is waited for: two comparisons a [`MIN_IDLE`] apart, then a
 /// whole [`MIN_IDLE`] before it is due.
 const UNTRACKED: Duration = Duration::from_secs(5);
@@ -646,18 +650,57 @@ async fn windowed(_order: &Stopped) -> HandlerOutcome {
     HandlerOutcome::ack()
 }
 
-fn window_service(url: &str) -> impl App + use<> {
+fn window_service(url: &str) -> impl App<State = ()> + use<> {
     RustStream::new(AppInfo::new("sweeps", "0.1.0"))
         .with_broker(RedisBroker::standalone(url), |b| {
             b.include(windowed.pipeline())
         })
 }
 
+/// A queue of its own for the stopped service: the two tests run beside each other.
+#[subscriber(RedisList::new("sweeps.c1.window.stop").reliable().min_idle(MIN_IDLE).recovery_zset("sweeps.c1.window.stop.claims").block(BLOCK))]
+async fn windowed_until_stopped(_order: &Stopped) -> HandlerOutcome {
+    HandlerOutcome::ack()
+}
+
+fn stopped_window_service(
+    url: &str,
+    publisher: Arc<OnceLock<RedisPublisher>>,
+) -> impl App<State = ()> + use<> {
+    RustStream::new(AppInfo::new("sweeps", "0.1.0")).with_broker(
+        RedisBroker::standalone(url),
+        |b| {
+            // A publisher of the service's broker, which refuses once the broker shuts down.
+            let b = b.after_startup(<Publish>::default(), async move |started| {
+                publisher.get_or_init(|| started);
+                Ok::<_, Infallible>(())
+            });
+            b.include(windowed_until_stopped.pipeline())
+        },
+    )
+}
+
+async fn start_window(
+    url: &str,
+    stop: bool,
+    publisher: &Arc<OnceLock<RedisPublisher>>,
+) -> Result<TestApp<()>, Box<dyn Error>> {
+    Ok(if stop {
+        TestApp::start_live(stopped_window_service(url, Arc::clone(publisher))).await?
+    } else {
+        TestApp::start_live(window_service(url)).await?
+    })
+}
+
 /// A `.pipeline()` service is stopped, or not, while the answer to its pipelined claim is on the
 /// way.
 async fn a_service_keeps_the_entries_it_was_claiming(stop: bool) -> Outcome {
-    let Some((url, admin, [queue, processing, claims])) = list_admin("sweeps.c1.window").await?
-    else {
+    let key = if stop {
+        "sweeps.c1.window.stop"
+    } else {
+        "sweeps.c1.window"
+    };
+    let Some((url, admin, [queue, processing, claims])) = list_admin(key).await? else {
         return Ok(());
     };
     let pool = admin.pool_handle()?;
@@ -666,33 +709,53 @@ async fn a_service_keeps_the_entries_it_was_claiming(stop: bool) -> Outcome {
     }
     let proxy = Proxy::start(&url).await;
     proxy.hold_replies(Some("LMOVE"));
-    let tb = TestApp::start_live(window_service(&proxy.url())).await?;
+    let publisher = Arc::default();
+    let tb = start_window(&proxy.url(), stop, &publisher).await?;
     until(async || llen(&pool, &processing).await == 3).await;
     if stop {
+        let publisher = publisher.get().expect("started");
+        let probe = format!("{key}.probe");
         let release = async {
-            // The stopping service sends nothing on the connection that waits for this answer,
-            // so the drop of its stream has no sign outside: the answer is held well past it.
-            sleep(Duration::from_millis(500)).await;
+            // The broker shuts down once every subscription's stream is dropped, so its refusal
+            // says the stop reached a claim that was still unanswered.
+            until(async || {
+                publisher
+                    .publish(OutgoingMessage::new(&probe, b""), None)
+                    .await
+                    .is_err()
+            })
+            .await;
             proxy.hold_replies(None);
         };
         let (stopped, ()) = tokio::join!(tb.shutdown(), release);
         stopped?;
+        assert_eq!(
+            llen(&pool, &processing).await,
+            3,
+            "the stopped service had taken delivery of its claim"
+        );
+        let _: i64 = pool.del(&probe).await?;
     } else {
         proxy.hold_replies(None);
         until(async || llen(&pool, &processing).await == 0).await;
         tb.shutdown().await?;
     }
     // A consumer started afterwards takes what the set still tracks.
-    let tb = TestApp::start_live(window_service(&url)).await?;
-    sleep(UNTRACKED).await;
-    tb.shutdown().await?;
-    assert_eq!(
-        llen(&pool, &processing).await,
-        0,
-        "queue {}, claims {}",
+    let tb = start_window(&url, stop, &Arc::default()).await?;
+    let taken = timeout(LIMIT, async {
+        while llen(&pool, &processing).await + llen(&pool, &queue).await > 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        taken.is_ok(),
+        "queue {}, processing {}, claims {}",
         llen(&pool, &queue).await,
+        llen(&pool, &processing).await,
         zcard(&pool, &claims).await,
     );
+    tb.shutdown().await?;
     admin.shutdown().await?;
     Ok(())
 }
@@ -1050,33 +1113,55 @@ async fn live_n1_an_earlier_release_sweeps_a_member_of_this_one() -> Outcome {
 /// With `tracked_after_its_settle` the first one was settled and its claim stayed in the set, as
 /// after a death between the `LREM` and the `ZREM` of a settle: then nothing is left to recover.
 async fn equal_values_run_once_each(key: &str, tracked_after_its_settle: bool) -> Outcome {
-    let Some((_, admin, [_, processing, claims])) = list_admin(key).await? else {
+    let Some((_, admin, [queue, processing, claims])) = list_admin(key).await? else {
         return Ok(());
     };
     let pool = admin.pool_handle()?;
+    // No claim of this test comes of age by itself: the test sets the age of the first.
+    let min_idle = LIMIT * 2;
     push(&admin, key, b"same").await?;
-    abandon(&admin, reliable(key)).await?;
+    abandon(&admin, reliable(key).min_idle(min_idle)).await?;
     if tracked_after_its_settle {
         let value: Value = pool.lindex(&processing, 0).await?;
         let _: i64 = pool.lrem(&processing, 1, value).await?;
     }
-    sleep(Duration::from_millis(600)).await;
+    let [(first, _)] = &scored(&pool, &claims).await[..] else {
+        panic!("one claim");
+    };
     push(&admin, key, b"same").await?;
-    let mut worker = admin.subscribe_list(reliable(key)).await?;
+    let mut worker = admin
+        .subscribe_list(reliable(key).min_idle(min_idle))
+        .await?;
     let mut stream = Box::pin(worker.stream());
-    let second = timeout(DUE, stream.next()).await?.expect("open")?;
+    let second = timeout(LIMIT, stream.next()).await?.expect("open")?;
     // The first claim is past `min_idle` now, the second is not.
-    sleep(Duration::from_millis(600)).await;
-    let next = timeout(Duration::from_millis(200), stream.next()).await;
-    let repeats = usize::from(next.is_ok());
-    let owed = usize::from(!tracked_after_its_settle);
-    assert_eq!(
-        repeats,
-        owed,
-        "claims {}, processing {}",
-        zcard(&pool, &claims).await,
-        llen(&pool, &processing).await,
-    );
+    let aged = (min_idle * 2).as_secs_f64().mul_add(-1000.0, epoch_ms());
+    let _: Option<f64> = pool
+        .zadd(
+            &claims,
+            Some(SetOptions::XX),
+            None,
+            false,
+            false,
+            (aged, first.clone()),
+        )
+        .await?;
+    if tracked_after_its_settle {
+        // The sweep drops the claim of the settled entry, and moves nothing: the queue stays
+        // empty, and the entry being worked on is the one left.
+        tokio::select! {
+            _ = stream.next() => panic!("the value of a settled claim came back"),
+            () = until(async || zcard(&pool, &claims).await == 1) => {}
+        }
+        assert_eq!(
+            (llen(&pool, &queue).await, llen(&pool, &processing).await),
+            (0, 1)
+        );
+    } else {
+        let orphan = timeout(LIMIT, stream.next()).await?.expect("open")?;
+        assert_eq!(orphan.payload(), b"same");
+        orphan.ack().await?;
+    }
     second.ack().await?;
     admin.shutdown().await?;
     Ok(())

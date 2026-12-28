@@ -77,6 +77,9 @@ impl State {
         let slot = (key.clone(), group.clone());
         for id in ids.iter().copied() {
             let idle = self.idle_of(key, group, id);
+            // A server leaves a blocked read with the wake-up time it saw first; in production
+            // `Hold::wake` ends that read with `CLIENT UNBLOCK`, and waking it here stands in for
+            // that, so a second reader of the group may see the entry earlier than on a server.
             // An entry that is due at once stays counted: releasing it and counting it again would
             // let a settling harness see nothing owed in between.
             if let (Some(idle), Some(min_idle)) = (idle, claim)
@@ -307,19 +310,29 @@ mod tests {
     use fred::interfaces::{ClientLike, KeysInterface, StreamsInterface};
     use fred::types::config::Config;
     use fred::types::{Builder, ClusterHash, CustomCommand, Value};
-    use tokio::time::{Instant, sleep};
+    use tokio::time::{Instant, sleep, sleep_until, timeout};
 
     use crate::hold::renewal::RENEW_SCRIPT;
     use crate::in_process::{Server, connect};
 
     const GROUP: &str = "g";
-    /// The idle threshold of the blocked reads.
-    const MIN_IDLE: Duration = Duration::from_millis(600);
+    /// An idle time no test waits out: an entry comes due under it only when it is released.
+    const HELD_IDLE: Duration = Duration::from_secs(60);
+    /// The `BLOCK` of a read the server is left to end by itself.
+    const RELEASE_BLOCK: Duration = Duration::from_secs(3);
+    /// The idle threshold of a blocked read whose entry is renewed, and when after the delivery it
+    /// is: a reader that counts from the delivery takes the entry that much too early.
+    const RENEWED_IDLE: Duration = Duration::from_secs(4);
+    const RENEWED_AFTER: Duration = Duration::from_secs(2);
+    /// How long a blocked read is waited for, past every due time it can have.
+    const BLOCKED: Duration = Duration::from_secs(10);
 
     struct Redis {
         client: Client,
         /// The connection of a blocked read, which holds it until the read answers.
         reader: Client,
+        /// The id a server gave `reader`.
+        reader_id: String,
         /// The in-process server, which takes a blocked read's wait itself.
         server: Option<Arc<Server>>,
     }
@@ -333,6 +346,7 @@ mod tests {
         Redis {
             client: pool.next().clone(),
             reader: pool.next().clone(),
+            reader_id: String::new(),
             server: Some(server),
         }
     }
@@ -352,9 +366,11 @@ mod tests {
         );
         client.init().await.expect("connect");
         reader.init().await.expect("connect");
+        let id = send(&reader, &["CLIENT", "ID"]).await.expect("client id");
         Some(Redis {
             client,
             reader,
+            reader_id: id.as_string().expect("an id"),
             server: None,
         })
     }
@@ -404,31 +420,64 @@ mod tests {
                 .expect("rows")
         }
 
+        /// Waits until the read of [`blocked_claim`](Self::blocked_claim) is blocked.
+        async fn blocked(&self) {
+            if self.server.is_some() {
+                // The paused clock moves once every task waits, the read among them.
+                sleep(Duration::from_millis(1)).await;
+                return;
+            }
+            let list = ["CLIENT", "LIST", "ID", &self.reader_id];
+            timeout(BLOCKED, async {
+                loop {
+                    let line = self.done(&list).await.as_string().expect("a client");
+                    if line.contains(" flags=b") {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the read never blocked");
+        }
+
         /// The ids a claiming read by `b` takes once it has something, as a reader blocked on the
-        /// server gets them.
-        async fn blocked_claim(&self, key: &str) -> Vec<String> {
+        /// server gets them; none if it has nothing for `block`.
+        async fn blocked_claim(
+            &self,
+            key: &str,
+            min_idle: Duration,
+            block: Duration,
+        ) -> Vec<String> {
             let reader = self
                 .server
                 .as_ref()
-                .map(|server| server.attach_stream(key, GROUP, "b", Some(MIN_IDLE), true, None));
-            if let (Some(server), Some(reader)) = (&self.server, reader) {
-                server.readable(reader).await;
+                .map(|server| server.attach_stream(key, GROUP, "b", Some(min_idle), true, None));
+            if let (Some(server), Some(reader)) = (&self.server, reader)
+                && timeout(block, server.readable(reader)).await.is_err()
+            {
+                return Vec::new();
             }
-            let min_idle = MIN_IDLE.as_millis().to_string();
+            let min_idle = min_idle.as_millis().to_string();
+            let block_ms = block.as_millis().to_string();
             let read = [
                 "XREADGROUP",
                 "GROUP",
                 GROUP,
                 "b",
                 "BLOCK",
-                "5000",
+                &block_ms,
                 "CLAIM",
                 &min_idle,
                 "STREAMS",
                 key,
                 ">",
             ];
-            let reply = send(&self.reader, &read).await.expect("a claiming read");
+            // An empty reply is the server's own end of the read; running out of this limit is not.
+            let reply = timeout(block + BLOCKED, send(&self.reader, &read))
+                .await
+                .expect("the server never ended the read")
+                .expect("a claiming read");
             if reply.is_null() {
                 return Vec::new();
             }
@@ -567,40 +616,80 @@ mod tests {
 
     async fn a_blocked_reader_gets_a_renewed_entry_at_its_new_time(redis: Redis) {
         let key = "claims.renewed";
-        let delivered = Instant::now();
         redis.pending_at_a(key, &["1-1"]).await;
+        let delivered = Instant::now();
         let renew = async {
-            sleep(MIN_IDLE / 2).await;
+            redis.blocked().await;
+            sleep_until(delivered + RENEWED_AFTER).await;
+            let renewed = Instant::now();
             let renew = ["EVAL", RENEW_SCRIPT, "1", key, GROUP, "a", "1-1", "1", "0"];
             assert_eq!(ids(redis.done(&renew).await), ["1-1"]);
+            renewed
         };
-        let (claimed, ()) = tokio::join!(redis.blocked_claim(key), renew);
+        let claim = async {
+            let claimed = redis.blocked_claim(key, RENEWED_IDLE, BLOCKED).await;
+            (claimed, Instant::now())
+        };
+        let ((claimed, at), renewed) = tokio::join!(claim, renew);
         assert_eq!(claimed, ["1-1"]);
-        let waited = delivered.elapsed();
-        assert!(waited >= MIN_IDLE * 3 / 2, "claimed after {waited:?}");
-        assert!(waited < MIN_IDLE * 5, "claimed after {waited:?}");
+        let waited = at - renewed;
+        // The server counts the idle time in whole milliseconds.
+        assert!(
+            waited + Duration::from_millis(50) >= RENEWED_IDLE,
+            "claimed {waited:?} after the renewal"
+        );
     }
 
-    async fn an_entry_released_to_due_reaches_a_blocked_reader(redis: Redis) {
+    /// Releases `1-1` of consumer `a`: idle for [`HELD_IDLE`] at once, so due.
+    async fn release(redis: &Redis, key: &str) {
+        let due = HELD_IDLE.as_millis().to_string();
+        let release = ["EVAL", RENEW_SCRIPT, "1", key, GROUP, "a", "1-1", "1", &due];
+        assert_eq!(ids(redis.done(&release).await), ["1-1"]);
+    }
+
+    /// The in-process server wakes a blocked read for a released entry, standing in for the
+    /// `CLIENT UNBLOCK` the crate sends to a server.
+    #[tokio::test(start_paused = true)]
+    async fn released_in_process() {
+        let redis = in_process().await;
         let key = "claims.released";
-        let delivered = Instant::now();
         redis.pending_at_a(key, &["1-1"]).await;
-        let release = async {
-            sleep(MIN_IDLE / 3).await;
-            let due = MIN_IDLE.as_millis().to_string();
-            let release = ["EVAL", RENEW_SCRIPT, "1", key, GROUP, "a", "1-1", "1", &due];
-            assert_eq!(ids(redis.done(&release).await), ["1-1"]);
+        let delivered = Instant::now();
+        let released = async {
+            redis.blocked().await;
+            release(&redis, key).await;
         };
-        let (claimed, ()) = tokio::join!(redis.blocked_claim(key), release);
+        let (claimed, ()) = tokio::join!(redis.blocked_claim(key, HELD_IDLE, BLOCKED), released);
         assert_eq!(claimed, ["1-1"]);
         let waited = delivered.elapsed();
-        eprintln!("released entry claimed after {waited:?}");
-        assert!(waited < MIN_IDLE * 2, "claimed after {waited:?}");
+        assert!(waited < Duration::from_secs(1), "claimed after {waited:?}");
+    }
+
+    /// A server does not wake a blocked read for a released entry, which is why the crate ends
+    /// that read itself; a read started afterwards takes the entry at once.
+    #[tokio::test]
+    async fn released_live() {
+        let Some(redis) = live("REDIS_84_TEST_URL").await else {
+            return;
+        };
+        let key = "claims.released";
+        redis.pending_at_a(key, &["1-1"]).await;
+        let released = async {
+            redis.blocked().await;
+            release(&redis, key).await;
+        };
+        let (claimed, ()) =
+            tokio::join!(redis.blocked_claim(key, HELD_IDLE, RELEASE_BLOCK), released);
+        assert_eq!(claimed, Vec::<String>::new(), "the server woke the read");
+        assert_eq!(
+            redis.blocked_claim(key, HELD_IDLE, RELEASE_BLOCK).await,
+            ["1-1"]
+        );
     }
 
     macro_rules! both_modes {
         ($($body:ident on $variable:literal as $local:ident, $stand:ident;)*) => {$(
-            #[tokio::test]
+            #[tokio::test(start_paused = true)]
             async fn $local() {
                 $body(in_process().await).await;
             }
@@ -624,8 +713,6 @@ mod tests {
             as script_in_process, script_live;
         a_blocked_reader_gets_a_renewed_entry_at_its_new_time on "REDIS_84_TEST_URL"
             as renewed_in_process, renewed_live;
-        an_entry_released_to_due_reaches_a_blocked_reader on "REDIS_84_TEST_URL"
-            as released_in_process, released_live;
     }
 
     #[tokio::test]
