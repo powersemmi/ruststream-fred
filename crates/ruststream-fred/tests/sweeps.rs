@@ -376,24 +376,43 @@ async fn live_d1_a_refused_write_is_tried_again_at_once() -> Outcome {
 }
 
 #[derive(Debug, Deserialize, Outgoing, PartialEq, Serialize)]
-#[outgoing(name = "sweeps.stop")]
 struct Stopped {
     id: u64,
 }
 
-#[subscriber(RedisStream::new("sweeps.stop").group("workers").block(BLOCK).delayed_retry(DelayedRetry::DurableZset { key: "sweeps.stop.due".to_owned(), ttl: None }))]
-async fn stopped(_order: &Stopped) -> HandlerOutcome {
-    HandlerOutcome::retry_after(Duration::from_millis(500))
+/// The service a case stops, on a stream of its own: the cases run beside each other.
+macro_rules! stop_service {
+    ($case:ident, $key:literal) => {
+        mod $case {
+            use super::*;
+
+            pub(super) const KEY: &str = $key;
+
+            #[subscriber(RedisStream::new(KEY).group("workers").block(BLOCK).delayed_retry(DelayedRetry::DurableZset { key: concat!($key, ".due").to_owned(), ttl: None }))]
+            async fn stopped(_order: &Stopped) -> HandlerOutcome {
+                HandlerOutcome::retry_after(Duration::from_millis(500))
+            }
+
+            pub(super) fn service(url: &str) -> impl App + use<> {
+                RustStream::new(AppInfo::new("sweeps", "0.1.0"))
+                    .with_broker(RedisBroker::standalone(url), |b| b.include(stopped))
+            }
+        }
+    };
 }
 
-fn service(url: &str) -> impl App + use<> {
-    RustStream::new(AppInfo::new("sweeps", "0.1.0"))
-        .with_broker(RedisBroker::standalone(url), |b| b.include(stopped))
-}
+stop_service!(running, "sweeps.stop.running");
+stop_service!(removal, "sweeps.stop.removal");
+stop_service!(claim, "sweeps.stop.claim");
 
 /// The service is stopped, or not, while the answer to the sweep's claim is on the way.
-async fn a_service_keeps_the_retry_it_was_moving(stop: bool, at: At) -> Outcome {
-    let Some((url, admin)) = admin(&["sweeps.stop", "sweeps.stop.due"]).await? else {
+async fn a_service_keeps_the_retry_it_was_moving<A: App>(
+    (key, service): (&str, impl FnOnce(&str) -> A),
+    stop: bool,
+    at: At,
+) -> Outcome {
+    let due = format!("{key}.due");
+    let Some((url, admin)) = admin(&[key, &due]).await? else {
         return Ok(());
     };
     let pool = admin.pool_handle()?;
@@ -402,13 +421,14 @@ async fn a_service_keeps_the_retry_it_was_moving(stop: bool, at: At) -> Outcome 
     proxy.hold_replies(Some(at.command()));
     tb.broker::<RedisBroker>()
         .message(&Stopped { id: 1 })
+        .to(key)
         .publish()
         .await?;
     until(async || {
         proxy.sent(at.command()) == 1
             && match at {
-                At::Claim => claimed_ahead(&pool, "sweeps.stop.due").await,
-                At::Removal => zcard(&pool, "sweeps.stop.due").await == 0,
+                At::Claim => claimed_ahead(&pool, &due).await,
+                At::Removal => zcard(&pool, &due).await == 0,
             }
     })
     .await;
@@ -420,14 +440,11 @@ async fn a_service_keeps_the_retry_it_was_moving(stop: bool, at: At) -> Outcome 
         };
         let (stopped, ()) = tokio::join!(tb.shutdown(), release);
         stopped?;
-        (
-            xlen(&pool, "sweeps.stop").await,
-            zcard(&pool, "sweeps.stop.due").await,
-        )
+        (xlen(&pool, key).await, zcard(&pool, &due).await)
     } else {
         proxy.hold_replies(None);
-        until(async || xlen(&pool, "sweeps.stop").await > 1).await;
-        let kept = (xlen(&pool, "sweeps.stop").await, 0);
+        until(async || xlen(&pool, key).await > 1).await;
+        let kept = (xlen(&pool, key).await, 0);
         tb.shutdown().await?;
         kept
     };
@@ -441,17 +458,19 @@ async fn a_service_keeps_the_retry_it_was_moving(stop: bool, at: At) -> Outcome 
 
 #[tokio::test]
 async fn live_d1_a_running_service_writes_its_retry_control() -> Outcome {
-    a_service_keeps_the_retry_it_was_moving(false, At::Removal).await
+    a_service_keeps_the_retry_it_was_moving((running::KEY, running::service), false, At::Removal)
+        .await
 }
 
 #[tokio::test]
 async fn live_d1_an_ordinary_stop_keeps_the_retry() -> Outcome {
-    a_service_keeps_the_retry_it_was_moving(true, At::Removal).await
+    a_service_keeps_the_retry_it_was_moving((removal::KEY, removal::service), true, At::Removal)
+        .await
 }
 
 #[tokio::test]
 async fn live_d1_an_ordinary_stop_keeps_a_claimed_retry() -> Outcome {
-    a_service_keeps_the_retry_it_was_moving(true, At::Claim).await
+    a_service_keeps_the_retry_it_was_moving((claim::KEY, claim::service), true, At::Claim).await
 }
 
 fn reliable(key: &str) -> RedisList {

@@ -250,22 +250,21 @@ async fn live_a_moved_back_group_ends_the_hold() -> Result<(), Box<dyn Error>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_renewal_in_flight_leaves_the_new_delivery_its_idle_time()
 -> Result<(), Box<dyn Error>> {
-    a_renewal_in_flight(Way::Commands).await
+    a_renewal_in_flight(Way::Commands, "hold.live.flight.commands").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_renewal_in_flight_with_verify_owner_leaves_the_new_delivery_its_idle_time()
 -> Result<(), Box<dyn Error>> {
-    a_renewal_in_flight(Way::VerifyOwner).await
+    a_renewal_in_flight(Way::VerifyOwner, "hold.live.flight.owner").await
 }
 
 /// The group is moved back while the last renewal of a held entry is on its way, and the renewal
 /// reaches the server after the new delivery did. The new delivery's idle time is its own.
-async fn a_renewal_in_flight(way: Way) -> Result<(), Box<dyn Error>> {
+async fn a_renewal_in_flight(way: Way, key: &'static str) -> Result<(), Box<dyn Error>> {
     let Some(url) = live::url("REDIS_84_TEST_URL") else {
         return Ok(());
     };
-    let key = "hold.live.flight";
     let direct = fresh(&url, key).await?;
     let proxy = Proxy::start(&url).await;
     let broker = connect(&proxy.url()).await?;
@@ -310,23 +309,22 @@ async fn a_renewal_in_flight(way: Way) -> Result<(), Box<dyn Error>> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_many_held_entries_share_their_renewals() -> Result<(), Box<dyn Error>> {
-    many_held_entries(Way::Commands).await
+    many_held_entries(Way::Commands, "hold.live.many.commands").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_many_held_entries_with_verify_owner_share_their_renewals()
 -> Result<(), Box<dyn Error>> {
-    many_held_entries(Way::VerifyOwner).await
+    many_held_entries(Way::VerifyOwner, "hold.live.many.owner").await
 }
 
 /// A thousand held entries cost their renewals per third of `min_idle`, stay at their count, and a
 /// shutdown waits for none of them. By commands a renewal is an `XPENDING` and an `XCLAIM` per
 /// entry, pipelined; by the script one command carries many entries.
-async fn many_held_entries(way: Way) -> Result<(), Box<dyn Error>> {
+async fn many_held_entries(way: Way, key: &'static str) -> Result<(), Box<dyn Error>> {
     let Some(url) = live::url("REDIS_84_TEST_URL") else {
         return Ok(());
     };
-    let key = "hold.live.many";
     let min_idle = Duration::from_millis(1500);
     let proxy = Proxy::start(&url).await;
     let broker = connect(&proxy.url()).await?;
@@ -365,23 +363,22 @@ async fn many_held_entries(way: Way) -> Result<(), Box<dyn Error>> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_renewal_late_on_its_way_costs_no_block() -> Result<(), Box<dyn Error>> {
-    a_late_renewal_on_its_way(Way::Commands).await
+    a_late_renewal_on_its_way(Way::Commands, "hold.live.late.renewal.commands").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_renewal_late_on_its_way_with_verify_owner_costs_no_block()
 -> Result<(), Box<dyn Error>> {
-    a_late_renewal_on_its_way(Way::VerifyOwner).await
+    a_late_renewal_on_its_way(Way::VerifyOwner, "hold.live.late.renewal.owner").await
 }
 
 /// The server counts a delay from when the renewal reached it, so on a slow link an entry falls
 /// due later than by the service's clock. A `reclaim` reads it then, not a whole `block` later.
-async fn a_late_renewal_on_its_way(way: Way) -> Result<(), Box<dyn Error>> {
+async fn a_late_renewal_on_its_way(way: Way, key: &'static str) -> Result<(), Box<dyn Error>> {
     const LATE: Duration = Duration::from_millis(200);
     let Some(url) = live::url("REDIS_TEST_URL") else {
         return Ok(());
     };
-    let key = "hold.live.late.renewal";
     let proxy = Proxy::start(&url).await;
     let broker = connect(&proxy.url()).await?;
     // Within `min_idle` the first command sets the due time, past it the last renewal does.
@@ -636,25 +633,27 @@ async fn live_a_user_without_the_rights_to_hold_keeps_the_delay_queue() -> Resul
 
 #[tokio::test]
 async fn live_a_refused_renewal_switches_to_the_released_way() -> Result<(), Box<dyn Error>> {
-    a_refused_renewal(Way::Commands, "-xclaim").await
+    a_refused_renewal(Way::Commands, "commands", "-xclaim").await
 }
 
 #[tokio::test]
 async fn live_a_refused_renewal_with_verify_owner_switches_to_the_released_way()
 -> Result<(), Box<dyn Error>> {
-    a_refused_renewal(Way::VerifyOwner, "-@scripting").await
+    a_refused_renewal(Way::VerifyOwner, "owner", "-@scripting").await
 }
 
 /// A right taken away while the service runs, which is also where a server that cannot be asked
 /// refuses first: the subscription goes over to the released behaviour and says so once.
-async fn a_refused_renewal(way: Way, revoked: &str) -> Result<(), Box<dyn Error>> {
+async fn a_refused_renewal(way: Way, case: &str, revoked: &str) -> Result<(), Box<dyn Error>> {
     let Some(url) = live::url("REDIS_TEST_URL") else {
         return Ok(());
     };
     let log = Log::default();
     let _capture = log.capture();
-    with_user(&url, "hold-revoked", &[], async |broker, admin| {
-        let key = "hold.live.revoked";
+    let user = format!("hold-revoked-{case}");
+    let key = format!("hold.live.revoked.{case}");
+    with_user(&url, &user, &[], async |broker, admin| {
+        let key = key.as_str();
         let _: i64 = admin
             .pool_handle()
             .expect("pool")
@@ -673,7 +672,7 @@ async fn a_refused_renewal(way: Way, revoked: &str) -> Result<(), Box<dyn Error>
             let next = timeout(LONG, stream.next()).await.expect("in time");
             held.push(next.expect("delivery").expect("entry"));
         }
-        acl(admin, &["SETUSER", "hold-revoked", revoked])
+        acl(admin, &["SETUSER", &user, revoked])
             .await
             .expect("revoke");
         let second = held.pop().expect("two");
