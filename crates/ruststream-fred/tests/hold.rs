@@ -8,8 +8,8 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::error::Error;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use fred::clients::Pool;
@@ -29,7 +29,7 @@ use ruststream_fred::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
-use tokio::time::timeout;
+use tokio::time::{Instant as ClockInstant, timeout};
 
 use crate::live;
 use crate::live::log::Log;
@@ -243,7 +243,7 @@ macro_rules! holding {
                 }
             }
 
-            #[subscriber(RedisStream::claiming("hold.overdue", WIDE).group("workers").block(BLOCK)$(.$step())?)]
+            #[subscriber(RedisStream::claiming("hold.overdue", OVERDUE_IDLE).group("workers").block(BLOCK)$(.$step())?)]
             pub(super) async fn overdue(order: &Overdue, ctx: &mut Context<'_, StreamContext, Replays>) -> HandlerOutcome {
                 if order.rewind {
                     if !ctx.state().rewound() {
@@ -258,7 +258,7 @@ macro_rules! holding {
                     return HandlerOutcome::ack();
                 }
                 match ctx.state().run() {
-                    0 => HandlerOutcome::retry_after(PAST_WIDE),
+                    0 => HandlerOutcome::retry_after(OVERDUE_DELAY),
                     1 => {
                         // The handler's own work.
                         tokio::time::sleep(REPLAY_WORK).await;
@@ -274,9 +274,9 @@ macro_rules! holding {
                     .with_broker(RedisBroker::standalone(url), |b| b.include(replayed))
             }
 
-            pub(super) fn overdue_app(url: &str) -> impl App<State = Replays> {
+            pub(super) fn overdue_app(url: &str, replays: Replays) -> impl App<State = Replays> {
                 RustStream::new(AppInfo::new("hold", "0.1.0"))
-                    .on_startup(|()| async { Ok::<_, Infallible>(Replays::default()) })
+                    .on_startup(|()| async move { Ok::<_, Infallible>(replays) })
                     .with_broker(RedisBroker::standalone(url), |b| {
                         b.include(overdue).workers(Workers::pool(nonzero!(2usize)))
                     })
@@ -613,10 +613,19 @@ async fn clear_keys(url: &str, names: &[&str]) -> Result<(), Box<dyn Error>> {
 /// Past `min_idle` by little, so a replay can start before the last renewal of the old hold.
 pub(crate) const WIDE: Duration = Duration::from_secs(6);
 pub(crate) const PAST_WIDE: Duration = Duration::from_millis(6500);
-/// When the group is moved back under `WIDE`, and how long the replay then works: past the old
-/// due time, and within `min_idle` of its own start.
-const REWIND_AT: Duration = Duration::from_millis(1500);
-const REPLAY_WORK: Duration = Duration::from_millis(5500);
+/// The idle time of the seek back over a held entry, and the delay past it the entry asks for: the
+/// old hold renews for the last time a third of `OVERDUE_IDLE` after the delivery, and a replay
+/// that starts before that renewal can be taken by it.
+const OVERDUE_IDLE: Duration = Duration::from_secs(15);
+const OVERDUE_DELAY: Duration = Duration::from_millis(15200);
+/// When the group is moved back under `OVERDUE_IDLE`, and how long the replay then works: a
+/// second and a half before that renewal, past the old due time by more than a second, and two
+/// seconds short of `min_idle` after its own start.
+const REWIND_AT: Duration = Duration::from_millis(3500);
+const REPLAY_WORK: Duration = Duration::from_secs(13);
+/// The limit on a publish to a live server: the one that moves the group back returns once the
+/// replay is done.
+const REPLAY_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Deserialize, Outgoing, PartialEq, Serialize)]
 #[outgoing(name = "hold.replayed")]
@@ -632,7 +641,15 @@ struct Overdue {
 
 /// How often the entry under test ran, and whether its group was moved back.
 #[derive(Clone, Default)]
-struct Replays(Arc<(AtomicUsize, AtomicBool)>);
+struct Replays(Arc<(AtomicUsize, AtomicBool)>, Arc<ReplayTimes>);
+
+/// When the entry under test was first delivered, and how long after that its replay started, on
+/// the clock of the app, which a paused test moves.
+#[derive(Default)]
+struct ReplayTimes {
+    delivered: OnceLock<ClockInstant>,
+    replayed_after: OnceLock<Duration>,
+}
 
 impl Replays {
     /// Whether the group was already moved back; it is from now on.
@@ -652,7 +669,33 @@ impl Replays {
     }
 
     fn run(&self) -> usize {
-        self.0.0.fetch_add(1, Ordering::SeqCst)
+        let run = self.0.0.fetch_add(1, Ordering::SeqCst);
+        match run {
+            0 => _ = self.1.delivered.set(ClockInstant::now()),
+            1 => {
+                if let Some(delivered) = self.1.delivered.get() {
+                    _ = self.1.replayed_after.set(delivered.elapsed());
+                }
+            }
+            _ => {}
+        }
+        run
+    }
+
+    /// Fails when the replay started too late to tell anything: the old hold renews for the last
+    /// time `OVERDUE_IDLE / 3` after the first delivery, and only a replay before that can be taken by it.
+    fn assert_replayed_before_the_last_renewal(&self) {
+        let after = *self
+            .1
+            .replayed_after
+            .get()
+            .expect("the replay never started");
+        assert!(
+            after < OVERDUE_IDLE / 3,
+            "the replay started {after:?} after the first delivery, not before the old hold's last \
+             renewal at {:?}: this run checked nothing",
+            OVERDUE_IDLE / 3
+        );
     }
 }
 
@@ -673,12 +716,14 @@ async fn a_replayed_entry_waits_its_own_delay(tb: TestApp<Replays>) -> Result<()
 /// A replay that asks its own renewal nothing and works past the old due time is delivered once.
 async fn a_replayed_entry_is_not_claimed_at_the_old_due_time(
     tb: TestApp<Replays>,
+    replays: Replays,
 ) -> Result<(), Box<dyn Error>> {
     let redis = tb.broker::<RedisBroker>();
     redis.message(&Overdue { rewind: false }).publish().await?;
     tb.advance(REWIND_AT).await?;
     redis.message(&Overdue { rewind: true }).publish().await?;
-    tb.advance(PAST_WIDE).await?;
+    tb.advance(OVERDUE_DELAY).await?;
+    replays.assert_replayed_before_the_last_renewal();
     redis.subscriber("hold.overdue").assert_called(4);
     tb.shutdown().await?;
     Ok(())
@@ -698,15 +743,18 @@ async fn a_seek_back_with_verify_owner_ends_the_hold_in_process() -> Result<(), 
 
 #[tokio::test(start_paused = true)]
 async fn a_seek_back_leaves_no_old_due_time_in_process() -> Result<(), Box<dyn Error>> {
-    let tb = TestApp::start(overdue_app("redis://localhost:6379")).await?;
-    a_replayed_entry_is_not_claimed_at_the_old_due_time(tb).await
+    let replays = Replays::default();
+    let tb = TestApp::start(overdue_app("redis://localhost:6379", replays.clone())).await?;
+    a_replayed_entry_is_not_claimed_at_the_old_due_time(tb, replays).await
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_seek_back_with_verify_owner_leaves_no_old_due_time_in_process()
 -> Result<(), Box<dyn Error>> {
-    let tb = TestApp::start(verify_owner::overdue_app("redis://localhost:6379")).await?;
-    a_replayed_entry_is_not_claimed_at_the_old_due_time(tb).await
+    let replays = Replays::default();
+    let app = verify_owner::overdue_app("redis://localhost:6379", replays.clone());
+    let tb = TestApp::start(app).await?;
+    a_replayed_entry_is_not_claimed_at_the_old_due_time(tb, replays).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -728,11 +776,14 @@ async fn live_a_seek_back_leaves_no_old_due_time() -> Result<(), Box<dyn Error>>
         return Ok(());
     };
     clear_keys(&url, &["overdue"]).await?;
-    let tb = TestApp::start_live(overdue_app(&url)).await?;
-    a_replayed_entry_is_not_claimed_at_the_old_due_time(tb).await?;
+    let replays = Replays::default();
+    let tb = TestApp::start_live_within(overdue_app(&url, replays.clone()), REPLAY_LIMIT).await?;
+    a_replayed_entry_is_not_claimed_at_the_old_due_time(tb, replays).await?;
     clear_keys(&url, &["overdue"]).await?;
-    let tb = TestApp::start_live(verify_owner::overdue_app(&url)).await?;
-    a_replayed_entry_is_not_claimed_at_the_old_due_time(tb).await
+    let replays = Replays::default();
+    let app = verify_owner::overdue_app(&url, replays.clone());
+    let tb = TestApp::start_live_within(app, REPLAY_LIMIT).await?;
+    a_replayed_entry_is_not_claimed_at_the_old_due_time(tb, replays).await
 }
 
 #[tokio::test(start_paused = true)]
