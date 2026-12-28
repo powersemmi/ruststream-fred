@@ -99,22 +99,21 @@ async fn move_back_and_read(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_batch_loses_only_the_entry_another_took() -> Result<(), Box<dyn Error>> {
-    a_batch_with_one_entry_taken(Way::Commands).await
+    a_batch_with_one_entry_taken(Way::Commands, "hold.live.batch.commands").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_batch_with_verify_owner_loses_only_the_entry_another_took()
 -> Result<(), Box<dyn Error>> {
-    a_batch_with_one_entry_taken(Way::VerifyOwner).await
+    a_batch_with_one_entry_taken(Way::VerifyOwner, "hold.live.batch.owner").await
 }
 
 /// Two entries share their renewals. One is taken between two rounds: the next round leaves it
 /// where it went and still renews the other.
-async fn a_batch_with_one_entry_taken(way: Way) -> Result<(), Box<dyn Error>> {
+async fn a_batch_with_one_entry_taken(way: Way, key: &'static str) -> Result<(), Box<dyn Error>> {
     let Some(url) = live::url("REDIS_84_TEST_URL") else {
         return Ok(());
     };
-    let key = "hold.live.batch";
     let mut a = Instance::start(way, &url, key).await?;
     publish(&a.direct, key, 2).await?;
     let mut stream = Box::pin(a.subscriber.stream());
@@ -156,33 +155,51 @@ async fn a_batch_with_one_entry_taken(way: Way) -> Result<(), Box<dyn Error>> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_renewal_held_within_the_limit_takes_nothing_back() -> Result<(), Box<dyn Error>> {
-    a_renewal_held_back(Way::Commands, IDLE + PERIOD / 2, "other").await
+    a_renewal_held_back(
+        Way::Commands,
+        "hold.live.held.short",
+        IDLE + PERIOD / 2,
+        "other",
+    )
+    .await
 }
 
 /// The documented limit of the default: a claim held up for longer than a period past `min_idle`
 /// finds the entry idle long enough again, and takes it back from the consumer that claimed it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_renewal_held_past_the_limit_takes_the_entry_back() -> Result<(), Box<dyn Error>> {
-    a_renewal_held_back(Way::Commands, IDLE + PERIOD + SLACK, "a").await
+    a_renewal_held_back(
+        Way::Commands,
+        "hold.live.held.long",
+        IDLE + PERIOD + SLACK,
+        "a",
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_renewal_held_past_the_limit_with_verify_owner_takes_nothing_back()
 -> Result<(), Box<dyn Error>> {
-    a_renewal_held_back(Way::VerifyOwner, IDLE + PERIOD + SLACK, "other").await
+    a_renewal_held_back(
+        Way::VerifyOwner,
+        "hold.live.held.owner",
+        IDLE + PERIOD + SLACK,
+        "other",
+    )
+    .await
 }
 
 /// Every renewal after `t0` waits on the way until `t0 + through`. Another consumer claims the
 /// entry at `t0 + min_idle`; `owner` has it once the renewals reached the server.
 async fn a_renewal_held_back(
     way: Way,
+    key: &'static str,
     through: Duration,
     owner: &str,
 ) -> Result<(), Box<dyn Error>> {
     let Some(url) = live::url("REDIS_84_TEST_URL") else {
         return Ok(());
     };
-    let key = "hold.live.held";
     let mut a = Instance::start(way, &url, key).await?;
     publish(&a.direct, key, 1).await?;
     let mut stream = Box::pin(a.subscriber.stream());
@@ -243,22 +260,31 @@ async fn live_a_group_moved_back_within_a_round_is_not_overridden() -> Result<()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_group_moved_back_right_after_the_delivery_loses_the_new_read()
 -> Result<(), Box<dyn Error>> {
-    a_move_back_right_after_the_delivery(Way::Commands, "a").await
+    a_move_back_right_after_the_delivery(Way::Commands, "hold.live.after.delivery.commands", "a")
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_group_moved_back_right_after_the_delivery_with_verify_owner_keeps_the_new_read()
 -> Result<(), Box<dyn Error>> {
-    a_move_back_right_after_the_delivery(Way::VerifyOwner, "other").await
+    a_move_back_right_after_the_delivery(
+        Way::VerifyOwner,
+        "hold.live.after.delivery.owner",
+        "other",
+    )
+    .await
 }
 
 /// The retry's renewal waits on the way while the group is moved back and another consumer reads
 /// the entry, and reaches the server a moment after that read; `owner` has the entry then.
-async fn a_move_back_right_after_the_delivery(way: Way, owner: &str) -> Result<(), Box<dyn Error>> {
+async fn a_move_back_right_after_the_delivery(
+    way: Way,
+    key: &'static str,
+    owner: &str,
+) -> Result<(), Box<dyn Error>> {
     let Some(url) = live::url("REDIS_84_TEST_URL") else {
         return Ok(());
     };
-    let key = "hold.live.after.delivery";
     let mut a = Instance::start(way, &url, key).await?;
     publish(&a.direct, key, 1).await?;
     let mut stream = Box::pin(a.subscriber.stream());
@@ -580,24 +606,34 @@ async fn live_a_script_held_up_is_repeated_and_keeps_the_delay() -> Result<(), B
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_question_held_up_keeps_a_delay_of_min_idle() -> Result<(), Box<dyn Error>> {
-    a_first_attempt_held_up_at_a_delay_of_min_idle(Way::Commands, "XPENDING").await
+    a_first_attempt_held_up_at_a_delay_of_min_idle(
+        Way::Commands,
+        "hold.live.held.min.idle.commands",
+        "XPENDING",
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_a_script_held_up_keeps_a_delay_of_min_idle() -> Result<(), Box<dyn Error>> {
-    a_first_attempt_held_up_at_a_delay_of_min_idle(Way::VerifyOwner, "EVALSHA").await
+    a_first_attempt_held_up_at_a_delay_of_min_idle(
+        Way::VerifyOwner,
+        "hold.live.held.min.idle.owner",
+        "EVALSHA",
+    )
+    .await
 }
 
 /// A delay of exactly `min_idle` leaves no idle time to set at the start, and nothing renews the
 /// entry later: the repeat still has to add the time the first attempt took.
 async fn a_first_attempt_held_up_at_a_delay_of_min_idle(
     way: Way,
+    key: &'static str,
     first: &'static str,
 ) -> Result<(), Box<dyn Error>> {
     let Some(url) = live::url("REDIS_84_TEST_URL") else {
         return Ok(());
     };
-    let key = "hold.live.held.min.idle";
     let mut a = Instance::start(way, &url, key).await?;
     publish(&a.direct, key, 1).await?;
     let mut stream = Box::pin(a.subscriber.stream());
@@ -712,7 +748,10 @@ async fn a_settlement_that_loses_its_reply(loss: Loss) -> Result<(), Box<dyn Err
     let Some(url) = live::url("REDIS_84_TEST_URL") else {
         return Ok(());
     };
-    let key = "hold.live.lost.reply";
+    let key = match loss {
+        Loss::Late => "hold.live.lost.reply.late",
+        Loss::Broken => "hold.live.lost.reply.broken",
+    };
     for delay in [IDLE / 2, IDLE + PERIOD] {
         let mut a = Instance::start(Way::Commands, &url, key).await?;
         publish(&a.direct, key, 1).await?;
