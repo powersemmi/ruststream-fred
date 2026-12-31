@@ -19,8 +19,8 @@ use ruststream::conformance::{capabilities, lifecycle, retry, settlement};
 use ruststream::testing::Backlog;
 use ruststream::{HeaderMap, IncomingMessage};
 use ruststream_fred::{
-    RedisBroker, RedisList, RedisListPublish, RedisPubSub, RedisPubSubPublish, RedisPublish,
-    RedisPublishOptions, RedisStream,
+    ConnectedRedisBroker, DelayedRetry, RedisBroker, RedisList, RedisListPublish, RedisPubSub,
+    RedisPubSubPublish, RedisPublish, RedisPublishOptions, RedisStream,
 };
 
 use crate::live;
@@ -263,15 +263,15 @@ async fn resolves_publish_options() {
 
 #[test]
 fn publishes_without_credentials() {
-    message_shape::publishes_without_credentials::<ruststream_fred::ConnectedRedisBroker, _>(
+    message_shape::publishes_without_credentials::<ConnectedRedisBroker, _>(
         &RedisPublish,
         "hunter2",
     );
-    message_shape::publishes_without_credentials::<ruststream_fred::ConnectedRedisBroker, _>(
+    message_shape::publishes_without_credentials::<ConnectedRedisBroker, _>(
         &RedisListPublish::new(),
         "hunter2",
     );
-    message_shape::publishes_without_credentials::<ruststream_fred::ConnectedRedisBroker, _>(
+    message_shape::publishes_without_credentials::<ConnectedRedisBroker, _>(
         &RedisPubSubPublish::new(),
         "hunter2",
     );
@@ -434,6 +434,40 @@ async fn refuses_like_the_server() {
         [Refusal::Subscription {
             source: RedisStream::new(unique_subject("conformance.refused")),
         }],
+    ))
+    .await;
+}
+
+/// The core's promise for a counted subscription, on each mode this crate counts in and on a
+/// delay queue, which counts on the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_counted_subscriptions_keep_the_cores_promise() {
+    let (Some(older), Some(newer)) = (live::url("REDIS_TEST_URL"), live::url("REDIS_84_TEST_URL"))
+    else {
+        return;
+    };
+    Box::pin(retry::counted(
+        move || RedisBroker::standalone(newer.clone()),
+        |key| {
+            RedisStream::claiming(key, MIN_IDLE)
+                .group("conformance")
+                .block(Duration::from_millis(20))
+        },
+        ConnectedRedisBroker::publisher,
+    ))
+    .await;
+    Box::pin(retry::counted(
+        move || RedisBroker::standalone(older.clone()),
+        |key| {
+            RedisStream::new(key)
+                .group("conformance")
+                .block(Duration::from_millis(20))
+                .delayed_retry(DelayedRetry::DurableZset {
+                    key: format!("{key}.delayed"),
+                    ttl: Some(Duration::from_secs(60)),
+                })
+        },
+        ConnectedRedisBroker::publisher,
     ))
     .await;
 }

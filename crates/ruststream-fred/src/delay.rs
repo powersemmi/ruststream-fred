@@ -242,7 +242,7 @@ impl DelayConfig {
     }
 
     /// The `ZADD` a delayed redelivery owes: the score it is due at and the member that carries
-    /// it, with the retry-count header raised.
+    /// it, with the retry-count header raised where the `envelope` carries headers.
     ///
     /// # Errors
     ///
@@ -257,8 +257,14 @@ impl DelayConfig {
         envelope: &Env,
     ) -> Result<(f64, Vec<u8>), SealError> {
         let fire_at = self.now_ms().saturating_add(delay_millis(delay));
-        let mut next = headers.clone();
-        next.insert(RETRY_COUNT_HEADER, next_retry_count(headers).to_string());
+        // Without room for headers the copy is the payload alone, with no count to carry.
+        let next = if Env::CARRIES_HEADERS {
+            let mut next = headers.clone();
+            next.insert(RETRY_COUNT_HEADER, next_retry_count(headers).to_string());
+            next
+        } else {
+            HeaderMap::new()
+        };
         envelope.seal_entry(payload.to_vec(), &next)?;
         Ok((as_score(fire_at), encode_member(id, payload, &next)))
     }

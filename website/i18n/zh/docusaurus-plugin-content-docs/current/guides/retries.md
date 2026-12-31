@@ -119,6 +119,7 @@ Redis 没有单条消息的延迟，没有死信结构，投递次数也只存�
 认领订阅和回收订阅读取 Redis 为条目保存的[投递次数](../components/acknowledgement/counts.md)。
 这个次数包括停止的工作者经历的投递，所以导致工作者崩溃的退款也计入上限。
 其他每种订阅读取运行时发布的副本上的重试次数消息头，延迟集合也会在每一轮把它加一。
+经由没有消息头的信封时，副本带不了这个消息头，[大于 1 的上限会被拒绝](../components/subscriptions/envelopes/without-headers.md#a-cap-needs-a-count)。
 
 重放条目的 [seek](../components/positions/seek.md) 会把它们作为新的投递再次发出。
 Redis 从 1 开始重新计算这类条目的投递次数，所以认领订阅和回收订阅从重放时起计算上限；重试次数消息头不变。

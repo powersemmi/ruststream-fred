@@ -100,6 +100,15 @@ macro_rules! dispatch {
 }
 
 impl Framing {
+    /// Whether the envelope behind this framing, the broker's own being `own`, carries headers.
+    /// An unrouted one answers `true`: the default publisher refuses to write it.
+    pub(crate) fn carries_headers<Own: Envelope>(self, own: &Own) -> bool {
+        const fn answer<Env: Envelope>(_: &Env) -> bool {
+            Env::CARRIES_HEADERS
+        }
+        dispatch!(self, own, envelope => answer(envelope), _unrouted => true)
+    }
+
     /// How the table holds `envelope` on a broker whose own envelope is `Own`.
     pub(crate) fn of<Own: Envelope, Env: Envelope>(envelope: &Env) -> Self {
         if TypeId::of::<Env>() == TypeId::of::<Own>() {

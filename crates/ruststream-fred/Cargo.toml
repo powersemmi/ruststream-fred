@@ -293,6 +293,15 @@ path = "examples/manual/redis_subscriptions_envelopes.rs"
 required-features = ["testing", "json"]
 
 [[example]]
+name = "redis_subscriptions_noop"
+required-features = ["testing", "json"]
+
+[[example]]
+name = "manual_redis_subscriptions_noop"
+path = "examples/manual/redis_subscriptions_noop.rs"
+required-features = ["testing", "json"]
+
+[[example]]
 name = "redis_streams_new"
 required-features = ["testing"]
 

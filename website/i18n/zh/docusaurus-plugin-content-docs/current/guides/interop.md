@@ -82,7 +82,7 @@ redis-cli XADD orders '*' id 1 email ann@example.com
 
 没有消息头的消息体如果在帧放标记的位置带有标记，就写在帧中，所以读回时不变。
 
-发布策略上指定的[信封](../components/subscriptions/envelopes.md)会写入另一种布局。
+发布策略上指定的[信封](../components/subscriptions/envelopes/index.md)会写入另一种布局。
 [`Framed`](api:ruststream_fred::envelope::Framed) 配合 `JsonCodec` 写入 JSON 文档，邮件程序弹出的是一个 JSON 对象：
 
 ```bash

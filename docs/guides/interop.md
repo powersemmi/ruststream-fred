@@ -82,7 +82,7 @@ By default the frame is binary, and it opens with a marker header named `ruststr
 
 A body without headers that carries the marker at the place a frame carries it is written in a frame, so it reads back unchanged.
 
-An [envelope](../components/subscriptions/envelopes.md) named on the publish policy writes another layout.
+An [envelope](../components/subscriptions/envelopes/index.md) named on the publish policy writes another layout.
 [`Framed`](api:ruststream_fred::envelope::Framed) with `JsonCodec` writes a JSON document, and the mailer pops a JSON object:
 
 ```bash

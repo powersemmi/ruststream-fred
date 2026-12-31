@@ -119,6 +119,7 @@ The cap reads one count, and where it comes from depends on the subscription.
 A claiming or reclaiming subscription reads the [delivery count](../components/acknowledgement/counts.md) Redis keeps for the entry.
 That count includes the deliveries of a worker that stopped, so a refund that crashed a worker counts against the cap too.
 Every other subscription reads the retry-count header on the copies the runtime publishes, and the delay set raises it on every round as well.
+Through an envelope without headers no copy carries that header, and [a cap above one is refused](../components/subscriptions/envelopes/without-headers.md#a-cap-needs-a-count).
 
 A [seek](../components/positions/seek.md) that replays entries delivers them again, as new deliveries.
 Redis counts a replayed entry's deliveries from one again, so a claiming or reclaiming subscription caps it from the replay on; the retry-count header does not move.

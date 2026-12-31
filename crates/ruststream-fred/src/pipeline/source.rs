@@ -9,8 +9,9 @@ use futures::Stream;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
-    AddressedCopies, BatchStream, BatchSubscriber, NamedCopies, RedeliveryAddress,
-    RedeliveryAddressed, RetryDeclaration, Seekable, Subscriber, SubscriptionSource,
+    AddressedCopies, BatchStream, BatchSubscriber, Counted, CountsDeliveries, NamedCopies,
+    RedeliveryAddress, RedeliveryAddressed, RetryDeclaration, Seekable, Subscriber,
+    SubscriptionSource,
 };
 
 use super::forms::{ListForm, PubSubForm, StreamForm};
@@ -19,7 +20,7 @@ use super::{Pipelined, RoundMessage, WindowMode};
 use crate::broker::ConnectedRedisBroker;
 use crate::envelope::{Envelope, EnvelopeChoice};
 use crate::error::RedisError;
-use crate::list::{ListReader, RedisList};
+use crate::list::{ListReader, ListWire, RedisList};
 use crate::pubsub::{PubSubWire, RedisPubSub, RedisPubSubPattern};
 use crate::seek::RedisGroupSeeker;
 use crate::stream::RedisStream;
@@ -67,6 +68,7 @@ impl<Inner, F: Form> Drop for PipelinedSubscriber<Inner, F> {
 impl<Env: Envelope> Subscriber for PipelinedSubscriber<RedisSubscriber<Env>, StreamForm<Env>> {
     type Message = RoundMessage<StreamForm<Env>>;
     type Error = RedisError;
+    const READS_HEADERS: bool = <RedisSubscriber<Env> as Subscriber>::READS_HEADERS;
     const DELIVERS_BATCHES: bool = true;
 
     /// Yields one delivery per entry, each with a slot in the window.
@@ -118,6 +120,7 @@ impl<Env> Debug for ChannelReader<Env> {
 impl<Env: Envelope> Subscriber for PipelinedSubscriber<ChannelReader<Env>, PubSubForm<Env>> {
     type Message = RoundMessage<PubSubForm<Env>>;
     type Error = RedisError;
+    const READS_HEADERS: bool = <PubSubWire<Env> as Subscriber>::READS_HEADERS;
     const DELIVERS_BATCHES: bool = true;
 
     /// Yields one delivery per message, each with a slot in the window.
@@ -133,6 +136,7 @@ impl<Env: Envelope> Subscriber for PipelinedSubscriber<ChannelReader<Env>, PubSu
 impl<Env: Envelope> Subscriber for PipelinedSubscriber<ListReader<Env>, ListForm<Env>> {
     type Message = RoundMessage<ListForm<Env>>;
     type Error = RedisError;
+    const READS_HEADERS: bool = <ListWire<Env> as Subscriber>::READS_HEADERS;
     const DELIVERS_BATCHES: bool = true;
 
     /// Yields one delivery per entry, each with a slot in the window, claiming the read's `COUNT`
@@ -232,7 +236,7 @@ where
 {
     type Subscriber =
         PipelinedSubscriber<RedisSubscriber<Env::Envelope>, StreamForm<Env::Envelope>>;
-    type Copies = AddressedCopies;
+    type Copies = Counted<AddressedCopies>;
 
     delegates!(ConnectedRedisBroker<BrokerEnv>, key);
 
@@ -261,7 +265,7 @@ where
     Mode: WindowMode,
 {
     type Subscriber = PipelinedSubscriber<ChannelReader<Env::Envelope>, PubSubForm<Env::Envelope>>;
-    type Copies = AddressedCopies;
+    type Copies = Counted<AddressedCopies>;
 
     delegates!(ConnectedRedisBroker<BrokerEnv>, channel);
 
@@ -295,7 +299,7 @@ where
     Mode: WindowMode,
 {
     type Subscriber = PipelinedSubscriber<ChannelReader<Env::Envelope>, PubSubForm<Env::Envelope>>;
-    type Copies = NamedCopies;
+    type Copies = Counted<NamedCopies>;
 
     fn name(&self) -> &str {
         self.descriptor().pattern()
@@ -336,7 +340,7 @@ where
     Mode: WindowMode,
 {
     type Subscriber = PipelinedSubscriber<ListReader<Env::Envelope>, ListForm<Env::Envelope>>;
-    type Copies = AddressedCopies;
+    type Copies = Counted<AddressedCopies>;
 
     delegates!(ConnectedRedisBroker<BrokerEnv>, key);
 
@@ -356,6 +360,28 @@ where
         Ok(PipelinedSubscriber::new(ListReader::new(wire), window))
     }
 }
+
+/// A pipelined descriptor counts where its descriptor counts.
+macro_rules! counted {
+    ($descriptor:ident) => {
+        impl<BrokerEnv, Env, Mode> CountsDeliveries<ConnectedRedisBroker<BrokerEnv>>
+            for Pipelined<$descriptor<Env>, Mode>
+        where
+            BrokerEnv: Envelope,
+            Env: EnvelopeChoice<BrokerEnv>,
+            Mode: WindowMode,
+        {
+            fn uncounted(&self) -> Option<&'static str> {
+                CountsDeliveries::<ConnectedRedisBroker<BrokerEnv>>::uncounted(self.descriptor())
+            }
+        }
+    };
+}
+
+counted!(RedisStream);
+counted!(RedisList);
+counted!(RedisPubSub);
+counted!(RedisPubSubPattern);
 
 addressed!(RedisStream);
 addressed!(RedisList);

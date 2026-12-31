@@ -37,10 +37,10 @@ use futures::stream::unfold;
 use ruststream::asyncapi::Bindings;
 use ruststream::runtime::IntoSource;
 use ruststream::{
-    AckError, AddressedCopies, BatchStream, BatchSubscriber, BufferedSubscriber, FromFramework,
-    HeaderMap, IncomingMessage, Lend, OutgoingMessage, PairError, Partitioned, PublishMessageError,
-    PublishOutcome, PublishPolicy, Publisher, RedeliveryAddress, RedeliveryAddressed,
-    RetryDeclaration, Settle, Subscriber, SubscriptionSource,
+    AckError, AddressedCopies, BatchStream, BatchSubscriber, BufferedSubscriber, Counted,
+    CountsDeliveries, FromFramework, HeaderMap, IncomingMessage, Lend, OutgoingMessage, PairError,
+    Partitioned, PublishMessageError, PublishOutcome, PublishPolicy, Publisher, RedeliveryAddress,
+    RedeliveryAddressed, RetryDeclaration, Settle, Subscriber, SubscriptionSource,
 };
 
 use crate::batch::{Member, ReadBatches};
@@ -54,6 +54,7 @@ use crate::publisher::joins_round;
 use crate::read_pause::ReadPause;
 use crate::recovery::{self, RecoveryConfig, Watch};
 use crate::redirect;
+use crate::uncounted::{headed, payload_alone};
 use crate::{error::RedisError, message::PARTITION_KEY_HEADER};
 use tracing::warn;
 
@@ -503,7 +504,7 @@ where
 {
     type Subscriber = RedisListSubscriber<Env::Envelope>;
     /// A retry copy is an `LPUSH` this process makes, and the list key is where it goes.
-    type Copies = AddressedCopies;
+    type Copies = Counted<AddressedCopies>;
 
     fn name(&self) -> &str {
         self.key()
@@ -523,6 +524,27 @@ where
     #[cfg(feature = "asyncapi")]
     fn channel_bindings(&self) -> Bindings {
         self.describe(crate::asyncapi::Envelope::of::<Env::Envelope>())
+    }
+}
+
+/// A list keeps no count in any mode.
+impl<BrokerEnv, Env> CountsDeliveries<ConnectedRedisBroker<BrokerEnv>> for RedisList<Env>
+where
+    BrokerEnv: Envelope,
+    Env: EnvelopeChoice<BrokerEnv>,
+{
+    fn uncounted(&self) -> Option<&'static str> {
+        Some(
+            if <<Env as EnvelopeChoice<BrokerEnv>>::Envelope as Envelope>::CARRIES_HEADERS {
+                headed!("Redis keeps no count of how often a list element was delivered")
+            } else {
+                payload_alone!(
+                    "Redis keeps no count of how often a list element was delivered",
+                    "A list has no mode in which Redis counts: give it an envelope with headers, \
+                     which its producers write too"
+                )
+            },
+        )
     }
 }
 
@@ -563,6 +585,7 @@ impl<Env: Envelope> RedisListSubscriber<Env> {
 impl<Env: Envelope> Subscriber for RedisListSubscriber<Env> {
     type Message = RedisListMessage<Env>;
     type Error = RedisError;
+    const READS_HEADERS: bool = <ListWire<Env> as Subscriber>::READS_HEADERS;
     const DELIVERS_BATCHES: bool = true;
 
     /// Yields one message per popped entry.
@@ -1143,6 +1166,7 @@ impl<Env: Envelope> ListReader<Env> {
 impl<Env: Envelope> Subscriber for ListWire<Env> {
     type Message = RedisListMessage<Env>;
     type Error = RedisError;
+    const READS_HEADERS: bool = Env::CARRIES_HEADERS;
 
     fn stream(&mut self) -> impl Stream<Item = Result<Self::Message, Self::Error>> + Send + '_ {
         unfold(self, |s| async move {
@@ -1526,6 +1550,10 @@ impl<Env: Envelope> Publisher for RedisListPublisher<Env> {
     /// queue, fixed by the policy and re-armed on every publish. What a call site still says is
     /// the partition key, framed into the entry with the message's other headers.
     type Options = RedisPublishOptions;
+
+    fn carries_headers(&self, _destination: &str) -> bool {
+        Env::CARRIES_HEADERS
+    }
 
     async fn send<'msg>(
         &self,

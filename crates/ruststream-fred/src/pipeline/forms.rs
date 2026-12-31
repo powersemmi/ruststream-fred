@@ -151,6 +151,12 @@ impl<Env: Envelope> Form for StreamForm<Env> {
             ops.push(StreamOp::Hold(Self::retry(msg, None)));
             return Ok(());
         }
+        // As on the direct path: a claimed entry an envelope without headers cannot copy stays
+        // pending.
+        if requeue && !Env::CARRIES_HEADERS && msg.redelivery_count().is_some() {
+            drop(msg.into_settle());
+            return Ok(());
+        }
         let (id, body) = msg.into_settle();
         if requeue {
             let fields = body

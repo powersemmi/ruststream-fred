@@ -256,6 +256,11 @@ impl<Env: Envelope> Settle for RedisMessage<Env> {
         xack(&handle).await
     }
 
+    /// Settles a rejected delivery, or retries it when `requeue` is set.
+    ///
+    /// On [`reclaim`](crate::RedisStream::reclaim), where the entry is not held and the envelope
+    /// carries no headers, a retry appends no copy: the entry stays pending and comes back after
+    /// `min_idle`.
     async fn nack(mut self, requeue: bool) -> Result<(), AckError> {
         let handle = self.ack.take().expect("RedisMessage settled twice");
         self.seeker.ensure_open_to_settle()?;
@@ -272,6 +277,13 @@ impl<Env: Envelope> Settle for RedisMessage<Env> {
                 .retry_now(&handle.id, self.delivered.unwrap_or(0))
                 .await?
         {
+            return Ok(());
+        }
+        // A claimed entry (Redis counts it) behind an envelope without headers: the copy would
+        // carry the count in a header, which cannot be written. Left pending, it comes back after
+        // `min_idle` with Redis's count one higher.
+        if requeue && !Env::CARRIES_HEADERS && self.delivered.is_some() {
+            drop(handle);
             return Ok(());
         }
         if requeue {

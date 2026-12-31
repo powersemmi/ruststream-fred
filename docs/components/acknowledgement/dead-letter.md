@@ -21,6 +21,7 @@ Under a cap an immediate retry travels as a copy the runtime publishes, so that 
 A `claiming` or `reclaim` subscription reads Redis's own [delivery count](./counts.md) instead and appends nothing.
 Redis keeps a delivery count only in a stream's pending entries list, which the claiming and reclaim modes read.
 On a list, a channel and a plain stream read, the runtime applies the cap with the count its copies carry.
+Through an envelope without headers no copy carries a count, and [a cap above one is refused](../subscriptions/envelopes/without-headers.md#a-cap-needs-a-count), while one attempt needs no count.
 The dead-letter key is an ordinary key of the same broker, and a subscription reads it like any other.
 A name one subscription reads as one Redis type and another writes as a second type stops the service at startup, and the error names both.
 

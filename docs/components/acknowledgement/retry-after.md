@@ -41,6 +41,7 @@ After a crash or a shutdown, which does not wait for the delays, the entry comes
 
 Holding needs the rights to run `XPENDING` and `XCLAIM` on the stream.
 A subscription whose user lacks one logs a warning and retries without a hold: on `claiming` the delay rounds up to `min_idle`, and on `reclaim` a retry is a copy that starts the delivery count over.
+Through an [envelope without headers](../subscriptions/envelopes/without-headers.md) no copy is made: the entry stays pending and comes back after `min_idle`.
 A `claiming` subscription also wakes its blocked read with `CLIENT UNBLOCK`; without that right a retry may be late by up to one [`block`](../subscriptions/block.md).
 
 ## Example

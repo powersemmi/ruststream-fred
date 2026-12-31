@@ -28,6 +28,7 @@ mod route;
 mod seek;
 mod settings;
 mod subscriber;
+mod uncounted;
 
 // These modules carry their own `//!` summaries. A second doc fragment here would be written in
 // the crate root's scope, and rustdoc would then resolve the module's intra-doc links there too.

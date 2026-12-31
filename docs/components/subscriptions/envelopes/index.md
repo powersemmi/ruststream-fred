@@ -1,5 +1,4 @@
 ---
-sidebar_position: 3
 title: Envelopes
 description: "An envelope is how a message's headers travel beside its payload; the broker names one, and a descriptor or a publish policy names its own."
 ---
@@ -45,14 +44,7 @@ A stream entry without the envelope's field arrives as one JSON object of its fi
 A payload that only looks like an envelope is written so that it reads back unchanged.
 A subscription and the publishers that write its name use one envelope.
 The broker's default publisher, which writes a retry copy and a reply that name no policy, writes the broker's envelope and the built-in ones.
-A subscription that reads through an envelope of the service's own, on a broker with another one, has its retry copies published through a policy that names it, `out_retry(Publish::new().envelope(MyEnvelope))`; the default publisher refuses that name, and the error names it.
 Two subscriptions that read one name through different envelopes stop the service at startup.
-
-`NoOp` has no room for headers, so a delivery read through it carries none of the message's.
-The headers a stream read itself reports, the delivery count and the idle time of a claiming read, stay.
-A publish through it that carries a header fails, and the error names the header and the destination.
-A retry copy the runtime publishes carries its retry count in a header, so a retry that makes one fails the same way through `NoOp`.
-A [`claiming`](../streams/claiming.md) or [`reclaim`](../streams/reclaim.md) subscription makes none: it [holds the entry](../acknowledgement/retry-after.md#a-held-entry).
 
 ## Example
 
@@ -74,24 +66,8 @@ Jobs go to a list as JSON documents, and a price feed publishes bare JSON.
 </TabItem>
 </Tabs>
 
-## An envelope of your own
+## Other layouts
 
-An envelope of the service's own implements [`Envelope`](api:ruststream_fred::envelope::Envelope).
-`locate` finds the payload in a value, `headers` reads the headers, and `seal` writes a message.
-A stream entry keeps the sealed value in `_payload` unless the envelope overrides `entry_field` or the other entry methods.
-A broker whose own envelope is one of the service's own, or `Framed` over a codec of the service's, registers itself with the test harness beside the tests: `ruststream::register_testable_broker!(RedisBroker<MyEnvelope>);`.
+[Without headers](./without-headers.md): a subscription whose messages come from a client that writes the payload alone.
 
-<Tabs groupId="api">
-<TabItem value="macros" label="Macros">
-
-```rust reference="examples/redis_subscriptions_envelopes.rs#custom"
-```
-
-</TabItem>
-<TabItem value="manual" label="Manual">
-
-```rust reference="examples/manual/redis_subscriptions_envelopes.rs#custom"
-```
-
-</TabItem>
-</Tabs>
+[An envelope of your own](./own-envelope.md): a layout this crate does not have.

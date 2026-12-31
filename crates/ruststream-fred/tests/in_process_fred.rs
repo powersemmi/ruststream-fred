@@ -25,9 +25,9 @@ use ruststream::runtime::{App, AppInfo, HandlerOutcome, PublishExt, RustStream};
 use ruststream::subscriber;
 use ruststream::testing::{InProcess, TestApp, TestableBroker, expect_published};
 use ruststream::{
-    AckError, AddressedCopies, BatchSubscriber, ConnectedBroker, HeaderMap, IncomingMessage,
-    NamedCopies, Outgoing, Partitioned, RawMessage, RedeliveryAddressed, Serialized, Settle,
-    Subscribe, Subscriber, SubscriptionSource, TransactionalPublisher, nonzero,
+    AckError, AddressedCopies, BatchSubscriber, ConnectedBroker, Counted, HeaderMap,
+    IncomingMessage, NamedCopies, Outgoing, Partitioned, RawMessage, RedeliveryAddressed,
+    Serialized, Settle, Subscribe, Subscriber, SubscriptionSource, TransactionalPublisher, nonzero,
 };
 use ruststream_fred::{
     ConnectedRedisBroker, PARTITION_KEY_HEADER, RedisBroker, RedisError, RedisList,
@@ -1453,13 +1453,14 @@ fn a_bare_name_addresses_its_own_copies() {
 }
 
 /// A pattern reads many channels and a glob is not a channel a `PUBLISH` can name, so the
-/// descriptor declares that the mount site names the destination.
+/// descriptor declares that the mount site names the destination. A channel keeps no count of its
+/// deliveries, which `Counted` lets it say in a refusal.
 #[test]
 fn a_pattern_leaves_the_destination_to_the_mount_site() {
     fn named<C, S>()
     where
         C: ConnectedBroker,
-        S: SubscriptionSource<C, Copies = NamedCopies>,
+        S: SubscriptionSource<C, Copies = Counted<NamedCopies>>,
     {
     }
     named::<ConnectedRedisBroker, RedisPubSubPattern>();
