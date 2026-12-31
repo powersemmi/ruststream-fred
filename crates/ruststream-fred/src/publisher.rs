@@ -12,8 +12,9 @@ use fred::types::Value;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
-    DefaultPublish, HeaderMap, OutgoingMessage, OwnedTransactions, PairError, PublishMessageError,
-    PublishOutcome, PublishPolicy, Publisher, Take, Transaction, TransactionalPublisher,
+    DefaultPublish, FromFramework, HeaderMap, OutgoingMessage, OwnedTransactions, PairError,
+    PublishMessageError, PublishOutcome, PublishPolicy, Publisher, Take, Transaction,
+    TransactionalPublisher,
 };
 use tracing::warn;
 
@@ -471,10 +472,11 @@ impl<Env: Envelope> Publisher for RedisDefaultPublisher<Env> {
     /// whichever family the name is written in.
     type Options = RedisPublishOptions;
 
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, Self::Error, Take> {
         let round = self
             .core
@@ -561,7 +563,7 @@ async fn append(pool: &Pool, key: &str, fields: Vec<(String, Vec<u8>)>) -> Resul
 
 /// The live stream publisher: [`RedisPublish`](struct@RedisPublish) paired with a connection. Cheap to clone.
 ///
-/// [`Publisher::publish`] appends the message to the stream named by
+/// A publish appends the message to the stream named by
 /// [`OutgoingMessage::name`](ruststream::OutgoingMessage::name) with `XADD <name> * ...`. The
 /// payload and headers are encoded as entry fields (see [`crate::RedisStream`] for the consuming
 /// side).
@@ -719,10 +721,11 @@ impl<Env: Envelope> Publisher for RedisPublisher<Env> {
     /// to a call site is the partition key, which leaves as an entry field like any other header.
     type Options = RedisPublishOptions;
 
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, Self::Error, Take> {
         if let Some(round) = self
             .core
@@ -947,10 +950,11 @@ impl<Env: Envelope> Transaction for RedisTransaction<Env> {
     type Options = RedisPublishOptions;
 
     /// Buffers the `XADD` locally; nothing reaches the server before [`commit`](Self::commit).
-    fn publish<'msg>(
+    fn send<'msg>(
         &mut self,
         msg: OutgoingMessage<'msg, BytesMut>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> impl Future<Output = PublishOutcome<'msg, Self::Error, Take>> {
         let (key, payload, headers) = msg.into_parts();
         let fields = self

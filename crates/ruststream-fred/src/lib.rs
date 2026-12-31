@@ -18,6 +18,8 @@ mod loopback;
 mod message;
 mod partition;
 mod publisher;
+#[cfg(test)]
+mod raw_message;
 mod read_pause;
 mod recovery;
 mod redirect;

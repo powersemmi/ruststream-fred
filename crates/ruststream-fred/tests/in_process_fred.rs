@@ -11,6 +11,8 @@
 
 #![cfg(feature = "testing")]
 
+use crate::raw_message::raw;
+use ruststream::runtime::PublishError;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -24,9 +26,8 @@ use ruststream::subscriber;
 use ruststream::testing::{InProcess, TestApp, TestableBroker, expect_published};
 use ruststream::{
     AckError, AddressedCopies, BatchSubscriber, ConnectedBroker, HeaderMap, IncomingMessage,
-    NamedCopies, Outgoing, OutgoingMessage, OwnedTransactions, Partitioned, Publisher, RawMessage,
-    RedeliveryAddressed, Serialized, Settle, Subscribe, Subscriber, SubscriptionSource,
-    Transaction, TransactionalPublisher, nonzero,
+    NamedCopies, Outgoing, Partitioned, RawMessage, RedeliveryAddressed, Serialized, Settle,
+    Subscribe, Subscriber, SubscriptionSource, TransactionalPublisher, nonzero,
 };
 use ruststream_fred::{
     ConnectedRedisBroker, PARTITION_KEY_HEADER, RedisBroker, RedisError, RedisList,
@@ -113,7 +114,9 @@ async fn pub_sub_round_trip_through_broker_traits() {
     let publisher = broker.publisher();
 
     publisher
-        .publish(OutgoingMessage::new("orders", b"o1"), None)
+        .message(&raw(b"o1"))
+        .to("orders")
+        .publish()
         .await
         .expect("publish");
 
@@ -139,11 +142,15 @@ async fn distinct_keys_are_isolated() {
     let publisher = broker.publisher();
 
     publisher
-        .publish(OutgoingMessage::new("orders", b"o"), None)
+        .message(&raw(b"o"))
+        .to("orders")
+        .publish()
         .await
         .expect("publish o");
     publisher
-        .publish(OutgoingMessage::new("events", b"e"), None)
+        .message(&raw(b"e"))
+        .to("events")
+        .publish()
         .await
         .expect("publish e");
 
@@ -164,7 +171,9 @@ async fn nack_requeue_redelivers_to_same_subscriber() {
     let publisher = broker.publisher();
 
     publisher
-        .publish(OutgoingMessage::new("orders", b"once"), None)
+        .message(&raw(b"once"))
+        .to("orders")
+        .publish()
         .await
         .expect("publish");
 
@@ -197,8 +206,13 @@ async fn headers_are_propagated_to_subscribers() {
     let mut headers = HeaderMap::new();
     headers.insert("content-type", "application/json");
     headers.insert("correlation-id", "abc-1");
-    let outgoing = OutgoingMessage::new("orders", b"{}").with_headers(headers);
-    publisher.publish(outgoing, None).await.expect("publish");
+    publisher
+        .message(&raw(b"{}"))
+        .to("orders")
+        .with_headers(headers)
+        .publish()
+        .await
+        .expect("publish");
 
     let mut stream = Box::pin(subscriber.stream());
     let msg = tokio::time::timeout(WAIT, stream.next())
@@ -216,11 +230,15 @@ async fn expect_published_observes_publishes() {
     let broker = connected().await;
     let publisher = broker.publisher();
     publisher
-        .publish(OutgoingMessage::new("events", b"first"), None)
+        .message(&raw(b"first"))
+        .to("events")
+        .publish()
         .await
         .expect("publish first");
     publisher
-        .publish(OutgoingMessage::new("events", b"second"), None)
+        .message(&raw(b"second"))
+        .to("events")
+        .publish()
         .await
         .expect("publish second");
     let observed = expect_published(&broker, "events", 2, Duration::from_secs(1)).await;
@@ -241,7 +259,9 @@ async fn stream_can_be_reentered() {
     let publisher = broker.publisher();
 
     publisher
-        .publish(OutgoingMessage::new("orders", b"one"), None)
+        .message(&raw(b"one"))
+        .to("orders")
+        .publish()
         .await
         .expect("publish one");
     {
@@ -250,7 +270,9 @@ async fn stream_can_be_reentered() {
     }
 
     publisher
-        .publish(OutgoingMessage::new("orders", b"two"), None)
+        .message(&raw(b"two"))
+        .to("orders")
+        .publish()
         .await
         .expect("publish two");
     let mut stream = Box::pin(subscriber.stream());
@@ -272,10 +294,10 @@ async fn partition_key_header_is_surfaced() {
 
     broker
         .publisher()
-        .publish(
-            OutgoingMessage::new("events", b"payload").with_headers(headers),
-            None,
-        )
+        .message(&raw(b"payload"))
+        .to("events")
+        .with_headers(headers)
+        .publish()
         .await
         .expect("publish");
 
@@ -304,7 +326,9 @@ async fn partition_key_absent_yields_none() {
 
     broker
         .publisher()
-        .publish(OutgoingMessage::new("events.bare", b"payload"), None)
+        .message(&raw(b"payload"))
+        .to("events.bare")
+        .publish()
         .await
         .expect("publish");
 
@@ -464,7 +488,9 @@ async fn batch_drains_in_publish_order() {
     let count = 5u8;
     for i in 0..count {
         publisher
-            .publish(OutgoingMessage::new("batch.order", &[i]), None)
+            .message(&raw([i]))
+            .to("batch.order")
+            .publish()
             .await
             .expect("publish");
     }
@@ -499,7 +525,9 @@ async fn batches_can_be_reentered() {
         .expect("subscribe");
 
     publisher
-        .publish(OutgoingMessage::new("batch.reenter", b"one"), None)
+        .message(&raw(b"one"))
+        .to("batch.reenter")
+        .publish()
         .await
         .expect("publish");
     {
@@ -519,7 +547,9 @@ async fn batches_can_be_reentered() {
     }
 
     publisher
-        .publish(OutgoingMessage::new("batch.reenter", b"two"), None)
+        .message(&raw(b"two"))
+        .to("batch.reenter")
+        .publish()
         .await
         .expect("publish");
     let mut batches = lent(sub.batches(nonzero!(8)));
@@ -549,11 +579,15 @@ async fn transaction_buffers_until_commit() {
 
     publisher.begin_transaction().await.expect("begin");
     publisher
-        .publish(OutgoingMessage::new("tx", b"first"), None)
+        .message(&raw(b"first"))
+        .to("tx")
+        .publish()
         .await
         .expect("publish first");
     publisher
-        .publish(OutgoingMessage::new("tx", b"second"), None)
+        .message(&raw(b"second"))
+        .to("tx")
+        .publish()
         .await
         .expect("publish second");
 
@@ -579,7 +613,9 @@ async fn transaction_abort_discards_buffer() {
 
     publisher.begin_transaction().await.expect("begin");
     publisher
-        .publish(OutgoingMessage::new("tx", b"discarded"), None)
+        .message(&raw(b"discarded"))
+        .to("tx")
+        .publish()
         .await
         .expect("publish");
     publisher.abort().await.expect("abort");
@@ -615,7 +651,9 @@ async fn transaction_misuse_errors() {
     ));
     // The rejected second begin must leave the open transaction intact.
     publisher
-        .publish(OutgoingMessage::new("tx.misuse", b"kept"), None)
+        .message(&raw(b"kept"))
+        .to("tx.misuse")
+        .publish()
         .await
         .expect("publish inside the open transaction");
     publisher.commit().await.expect("commit");
@@ -631,24 +669,35 @@ async fn owned_transactions_are_independent() {
     let broker = connected().await;
     let publisher = broker.publisher();
 
-    let mut orders = publisher.transaction().await.expect("open orders txn");
-    let mut audit = publisher.transaction().await.expect("open audit txn");
+    let mut orders = publisher
+        .owned_transaction()
+        .await
+        .expect("open orders txn");
+    let mut audit = publisher.owned_transaction().await.expect("open audit txn");
     orders
-        .publish(OutgoingMessage::new("owned.orders", b"o1"), None)
+        .message(&raw(b"o1"))
+        .to("owned.orders")
+        .publish()
         .await
         .expect("buffer o1");
     orders
-        .publish(OutgoingMessage::new("owned.orders", b"o2"), None)
+        .message(&raw(b"o2"))
+        .to("owned.orders")
+        .publish()
         .await
         .expect("buffer o2");
     audit
-        .publish(OutgoingMessage::new("owned.audit", b"a1"), None)
+        .message(&raw(b"a1"))
+        .to("owned.audit")
+        .publish()
         .await
         .expect("buffer a1");
 
     // A direct publish through the same handle is unaffected by the open transactions.
     publisher
-        .publish(OutgoingMessage::new("owned.orders", b"direct"), None)
+        .message(&raw(b"direct"))
+        .to("owned.orders")
+        .publish()
         .await
         .expect("direct publish");
     let observed = expect_published(&broker, "owned.orders", 2, Duration::from_millis(50)).await;
@@ -678,8 +727,10 @@ async fn owned_transaction_abort_discards_the_buffer() {
     let broker = connected().await;
     let publisher = broker.publisher();
 
-    let mut txn = publisher.transaction().await.expect("open txn");
-    txn.publish(OutgoingMessage::new("owned.abort", b"discarded"), None)
+    let mut txn = publisher.owned_transaction().await.expect("open txn");
+    txn.message(&raw(b"discarded"))
+        .to("owned.abort")
+        .publish()
         .await
         .expect("buffer");
     txn.abort().await.expect("abort");
@@ -708,7 +759,9 @@ async fn consumers_of_one_group_share_the_entries() {
         .expect("subscribe b");
     broker
         .publisher()
-        .publish(OutgoingMessage::new("shared", b"once"), None)
+        .message(&raw(b"once"))
+        .to("shared")
+        .publish()
         .await
         .expect("publish");
 
@@ -740,7 +793,9 @@ async fn the_earliest_consumer_of_a_group_takes_its_new_entries() {
         .expect("subscribe b");
     let publisher = broker.publisher();
     publisher
-        .publish(OutgoingMessage::new("led", b"to a"), None)
+        .message(&raw(b"to a"))
+        .to("led")
+        .publish()
         .await
         .expect("publish");
 
@@ -753,7 +808,9 @@ async fn the_earliest_consumer_of_a_group_takes_its_new_entries() {
 
     drop(first);
     publisher
-        .publish(OutgoingMessage::new("led", b"to b"), None)
+        .message(&raw(b"to b"))
+        .to("led")
+        .publish()
         .await
         .expect("publish");
     assert_eq!(next_payload(&mut second).await, b"to b");
@@ -773,7 +830,9 @@ async fn every_group_reads_every_entry() {
         .expect("subscribe shipping");
     broker
         .publisher()
-        .publish(OutgoingMessage::new("fanned", b"o"), None)
+        .message(&raw(b"o"))
+        .to("fanned")
+        .publish()
         .await
         .expect("publish");
 
@@ -788,7 +847,9 @@ async fn a_group_starts_where_its_descriptor_says() {
     let broker = connected().await;
     broker
         .publisher()
-        .publish(OutgoingMessage::new("history", b"old"), None)
+        .message(&raw(b"old"))
+        .to("history")
+        .publish()
         .await
         .expect("publish before any group");
 
@@ -827,7 +888,9 @@ async fn an_unacknowledged_entry_stays_pending_until_claimed() {
         .expect("subscribe fresh");
     broker
         .publisher()
-        .publish(OutgoingMessage::new("pending", b"stuck"), None)
+        .message(&raw(b"stuck"))
+        .to("pending")
+        .publish()
         .await
         .expect("publish");
     {
@@ -863,7 +926,9 @@ async fn an_unacknowledged_entry_stays_pending_until_claimed() {
 async fn a_list_keeps_its_elements_and_hands_each_to_one_consumer() {
     let broker = connected().await;
     let jobs = broker.list_publisher(RedisListPublish::new());
-    jobs.publish(OutgoingMessage::new("queue", b"early"), None)
+    jobs.message(&raw(b"early"))
+        .to("queue")
+        .publish()
         .await
         .expect("publish before any consumer");
 
@@ -899,15 +964,21 @@ async fn a_pattern_subscription_reads_every_matching_channel() {
         .expect("subscribe");
     let events = broker.pubsub_publisher(RedisPubSubPublish::new());
     events
-        .publish(OutgoingMessage::new("events.eu", b"eu"), None)
+        .message(&raw(b"eu"))
+        .to("events.eu")
+        .publish()
         .await
         .expect("publish eu");
     events
-        .publish(OutgoingMessage::new("events.us", b"us"), None)
+        .message(&raw(b"us"))
+        .to("events.us")
+        .publish()
         .await
         .expect("publish us");
     events
-        .publish(OutgoingMessage::new("orders.eu", b"elsewhere"), None)
+        .message(&raw(b"elsewhere"))
+        .to("orders.eu")
+        .publish()
         .await
         .expect("publish elsewhere");
 
@@ -930,7 +1001,9 @@ async fn pubsub_keeps_nothing_for_a_late_subscriber() {
     let broker = connected().await;
     broker
         .pubsub_publisher(RedisPubSubPublish::new())
-        .publish(OutgoingMessage::new("late", b"lost"), None)
+        .message(&raw(b"lost"))
+        .to("late")
+        .publish()
         .await
         .expect("publish");
     let mut sub = SubscriptionSource::subscribe(RedisPubSub::new("late"), &broker)
@@ -951,7 +1024,9 @@ async fn pubsub_holds_its_buffer_for_a_handler_that_falls_behind() {
     let publisher = broker.pubsub_publisher(RedisPubSubPublish::new());
     for index in 0..5_u8 {
         publisher
-            .publish(OutgoingMessage::new("burst", [index].as_slice()), None)
+            .message(&raw([index].as_slice()))
+            .to("burst")
+            .publish()
             .await
             .expect("publish");
     }
@@ -1001,24 +1076,32 @@ async fn a_write_of_the_wrong_type_is_refused() {
     let broker = connected().await;
     broker
         .publisher()
-        .publish(OutgoingMessage::new("typed.stream", b"x"), None)
+        .message(&raw(b"x"))
+        .to("typed.stream")
+        .publish()
         .await
         .expect("xadd");
     let err = broker
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new("typed.stream", b"x"), None)
+        .message(&raw(b"x"))
+        .to("typed.stream")
+        .publish()
         .await
         .expect_err("an LPUSH to a stream");
     assert!(format!("{err}").contains("WRONGTYPE"), "got {err}");
 
     broker
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new("typed.list", b"x"), None)
+        .message(&raw(b"x"))
+        .to("typed.list")
+        .publish()
         .await
         .expect("lpush");
     let err = broker
         .publisher()
-        .publish(OutgoingMessage::new("typed.list", b"x"), None)
+        .message(&raw(b"x"))
+        .to("typed.list")
+        .publish()
         .await
         .expect_err("an XADD to a list");
     assert!(format!("{err}").contains("WRONGTYPE"), "got {err}");
@@ -1134,7 +1217,9 @@ async fn a_sharded_publish_reaches_the_sharded_subscriptions_only() {
     .expect("ssubscribe");
     broker
         .pubsub_publisher(RedisPubSubPublish::new().mode(ruststream_fred::PubSubMode::Sharded))
-        .publish(OutgoingMessage::new("shards", b"s"), None)
+        .message(&raw(b"s"))
+        .to("shards")
+        .publish()
         .await
         .expect("spublish");
 
@@ -1207,22 +1292,31 @@ async fn a_publisher_errors_after_shutdown() {
     let broker = connected().await;
     let publisher = broker.publisher();
     publisher
-        .publish(OutgoingMessage::new("post.shutdown", b"before"), None)
+        .message(&raw(b"before"))
+        .to("post.shutdown")
+        .publish()
         .await
         .expect("publish before shutdown");
 
     broker.shutdown().await.expect("shutdown");
 
     let err = publisher
-        .publish(OutgoingMessage::new("post.shutdown", b"after"), None)
+        .message(&raw(b"after"))
+        .to("post.shutdown")
+        .publish()
         .await
         .expect_err("publishing through a handle aliasing a closed connection must error");
-    assert!(matches!(err.error(), RedisError::ShutDown), "got {err}");
-    let unsent = err
-        .into_message()
-        .expect("a refusal before the body is sealed hands it back");
-    assert_eq!(unsent.name(), "post.shutdown");
-    assert_eq!(unsent.into_payload().as_ref(), b"after");
+    // A refusal before the body is sealed hands the message back.
+    let PublishError::Publish {
+        source: RedisError::ShutDown,
+        message: Some(unsent),
+    } = &err
+    else {
+        panic!("got {err}");
+    };
+    assert_eq!(unsent.destination(), "post.shutdown");
+    let (_, payload, _) = unsent.clone().into_parts();
+    assert_eq!(payload.as_deref(), Some(b"after".as_slice()));
 }
 
 /// Pub/Sub cannot acknowledge on a real server, so it does not acknowledge here either.
@@ -1235,7 +1329,9 @@ async fn a_pubsub_delivery_cannot_be_settled() {
 
     broker
         .pubsub_publisher(RedisPubSubPublish::new())
-        .publish(OutgoingMessage::new("unsettleable.pubsub", b"e"), None)
+        .message(&raw(b"e"))
+        .to("unsettleable.pubsub")
+        .publish()
         .await
         .expect("publish");
 
@@ -1253,7 +1349,9 @@ async fn a_simple_list_delivery_cannot_be_settled_or_requeued() {
 
     broker
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new("unsettleable.list", b"j"), None)
+        .message(&raw(b"j"))
+        .to("unsettleable.list")
+        .publish()
         .await
         .expect("publish");
 
@@ -1277,7 +1375,9 @@ async fn a_reliable_list_requeues_onto_its_queue() {
             .expect("subscribe");
     broker
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new("settleable.list", b"x"), None)
+        .message(&raw(b"x"))
+        .to("settleable.list")
+        .publish()
         .await
         .expect("publish");
 
@@ -1795,7 +1895,9 @@ async fn a_reclaim_counts_the_entries_behind_those_in_flight() {
     for body in [b"1", b"2", b"3", b"4"] {
         broker
             .publisher()
-            .publish(OutgoingMessage::new("held", body), None)
+            .message(&raw(body))
+            .to("held")
+            .publish()
             .await
             .expect("publish");
         // Taken by a worker that never settles it.

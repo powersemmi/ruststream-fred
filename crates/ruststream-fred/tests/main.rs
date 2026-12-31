@@ -2,6 +2,8 @@
 
 mod lent;
 mod live;
+#[path = "../src/raw_message.rs"]
+mod raw_message;
 
 mod adopted_pool;
 mod adopted_redirects;

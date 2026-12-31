@@ -14,6 +14,8 @@
 
 #![cfg(feature = "testing")]
 
+use crate::raw_message::raw;
+use ruststream::runtime::PublishExt;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -22,9 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{Stream, StreamExt};
 use ruststream::testing::InProcess;
-use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
-};
+use ruststream::{Broker, ConnectedBroker, IncomingMessage, Settle, Subscriber};
 use ruststream_fred::{
     ConnectedRedisBroker, RedisBroker, RedisError, RedisPubSub, RedisPubSubPublish, RedisStream,
 };
@@ -115,7 +115,9 @@ async fn publish_entries(broker: &ConnectedRedisBroker, key: &str, count: usize)
     let publisher = broker.publisher();
     for _ in 0..count {
         publisher
-            .publish(OutgoingMessage::new(key, b"entry".as_slice()), None)
+            .message(&raw(b"entry".as_slice()))
+            .to(key)
+            .publish()
             .await
             .expect("publish");
     }
@@ -228,7 +230,9 @@ async fn a_pubsub_subscription_opened_on_another_runtime_keeps_its_connection() 
 
     broker
         .pubsub_publisher(RedisPubSubPublish::new())
-        .publish(OutgoingMessage::new(&channel, b"after".as_slice()), None)
+        .message(&raw(b"after".as_slice()))
+        .to(&channel)
+        .publish()
         .await
         .expect("publish");
     let message = {
