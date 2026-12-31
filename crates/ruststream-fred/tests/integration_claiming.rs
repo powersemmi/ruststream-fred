@@ -12,6 +12,8 @@
 //! reply, the order the server returns claimed and fresh entries in, the counters coming from the
 //! server's own pending entries list, and the refusal itself.
 
+use crate::raw_message::raw;
+use ruststream::runtime::PublishExt;
 use std::slice;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,9 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fred::interfaces::StreamsInterface;
 use futures::StreamExt;
-use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
-};
+use ruststream::{Broker, ConnectedBroker, IncomingMessage, Settle, Subscriber};
 use ruststream_fred::{
     ConnectedRedisBroker, DELIVERY_COUNT_HEADER, IDLE_MS_HEADER, RedisBroker, RedisError,
     RedisStream,
@@ -83,7 +83,9 @@ where
 async fn publish(broker: &ConnectedRedisBroker, key: &str, body: &[u8]) {
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key, body), None)
+        .message(&raw(body))
+        .to(key)
+        .publish()
         .await
         .expect("publish");
 }

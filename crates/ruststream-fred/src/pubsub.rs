@@ -33,8 +33,8 @@ use futures::stream::unfold;
 use ruststream::asyncapi::Bindings;
 use ruststream::runtime::IntoSource;
 use ruststream::{
-    AckError, AddressedCopies, BatchStream, BatchSubscriber, BufferedSubscriber, HeaderMap,
-    IncomingMessage, Lend, NamedCopies, OutgoingMessage, PairError, Partitioned,
+    AckError, AddressedCopies, BatchStream, BatchSubscriber, BufferedSubscriber, FromFramework,
+    HeaderMap, IncomingMessage, Lend, NamedCopies, OutgoingMessage, PairError, Partitioned,
     PublishMessageError, PublishOutcome, PublishPolicy, Publisher, RedeliveryAddress,
     RedeliveryAddressed, RetryDeclaration, Settle, Subscriber, SubscriptionSource,
 };
@@ -734,6 +734,7 @@ impl<Env: Envelope> RedisPubSubSubscriber<Env> {
 impl<Env: Envelope> Subscriber for RedisPubSubSubscriber<Env> {
     type Message = RedisPubSubMessage<Env>;
     type Error = RedisError;
+    const DELIVERS_BATCHES: bool = true;
 
     /// Yields one message per Pub/Sub delivery.
     ///
@@ -1285,10 +1286,11 @@ impl<Env: Envelope> Publisher for RedisPubSubPublisher<Env> {
     /// the payload with the message's other headers.
     type Options = RedisPublishOptions;
 
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, Self::Error, Lend> {
         let (channel, payload, headers) = msg.into_parts();
         let headers = resolved_headers(headers, options);

@@ -670,6 +670,7 @@ impl<Env: Envelope> RedisSubscriber<Env> {
 impl<Env: Envelope> Subscriber for RedisSubscriber<Env> {
     type Message = RedisMessage<Env>;
     type Error = RedisError;
+    const DELIVERS_BATCHES: bool = true;
 
     /// Yields one message per entry, refilling from Redis when the local buffer drains.
     ///
@@ -758,13 +759,13 @@ mod tests {
 
     use futures::{StreamExt, poll};
     use ruststream::testing::InProcess;
-    use ruststream::{
-        IncomingMessage, OutgoingMessage, Publisher, Seekable, Seeker, Settle, Subscriber,
-    };
+    use ruststream::{IncomingMessage, Seekable, Seeker, Settle, Subscriber};
     use tokio::time::timeout;
 
     use super::*;
+    use crate::raw_message::raw;
     use crate::{ConnectedRedisBroker, RedisBroker, RedisGroupPosition, RedisStream};
+    use ruststream::runtime::PublishExt;
 
     const KEY: &str = "seeks";
     const QUIET: Duration = Duration::from_millis(500);
@@ -786,7 +787,9 @@ mod tests {
     async fn publish(broker: &ConnectedRedisBroker, payload: &str) {
         broker
             .publisher()
-            .publish(OutgoingMessage::new(KEY, payload.as_bytes()), None)
+            .message(&raw(payload.as_bytes()))
+            .to(KEY)
+            .publish()
             .await
             .expect("publish");
     }

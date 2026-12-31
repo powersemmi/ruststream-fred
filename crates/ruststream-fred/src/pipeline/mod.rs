@@ -536,7 +536,7 @@ mod bindable {
 /// ```compile_fail,E0277
 /// use std::convert::Infallible;
 ///
-/// use ruststream::{Lend, OutgoingMessage, PublishOutcome, Publisher};
+/// use ruststream::{FromFramework, Lend, OutgoingMessage, PublishOutcome, Publisher};
 /// use ruststream_fred::pipeline::Bindable;
 ///
 /// #[derive(Clone)]
@@ -547,10 +547,11 @@ mod bindable {
 ///     type Error = Infallible;
 ///     type Options = ();
 ///
-///     async fn publish<'msg>(
+///     async fn send<'msg>(
 ///         &self,
 ///         _msg: OutgoingMessage<'msg>,
-///         _options: Option<&()>,
+///         options: Option<&()>,
+///         _by: FromFramework,
 ///     ) -> PublishOutcome<'msg, Infallible, Lend> {
 ///         Ok(())
 ///     }

@@ -5,6 +5,7 @@
 #![allow(clippy::future_not_send)]
 #![cfg(feature = "testing")]
 
+use crate::raw_message::raw;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::error::Error;
@@ -18,9 +19,7 @@ use fred::types::{ClusterHash, CustomCommand, Value};
 use futures::{Stream, StreamExt};
 use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::testing::{InProcess, TestApp};
-use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
-};
+use ruststream::{Broker, ConnectedBroker, IncomingMessage, Publisher, Settle, Subscriber};
 use ruststream_fred::context::{StreamContext, keys};
 use ruststream_fred::stream::prelude::*;
 use ruststream_fred::{
@@ -945,9 +944,7 @@ pub(crate) async fn publish(
 ) -> Result<(), Box<dyn Error>> {
     let publisher = broker.publisher();
     for _ in 0..count {
-        publisher
-            .publish(OutgoingMessage::new(key, b"x"), None)
-            .await?;
+        publisher.message(&raw(b"x")).to(key).publish().await?;
     }
     Ok(())
 }

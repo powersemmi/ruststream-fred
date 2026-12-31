@@ -4,6 +4,7 @@
 //! The order is forced, never raced: a read blocks on the server before the seek, or the proxy
 //! holds the reply of one of the two commands.
 
+use crate::raw_message::raw;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
@@ -18,8 +19,7 @@ use ruststream::runtime::{App, AppInfo, RustStream, Workers};
 #[cfg(feature = "testing")]
 use ruststream::testing::TestApp;
 use ruststream::{
-    BatchSubscriber, Broker, IncomingMessage, OutgoingMessage, Publisher, Seekable, Seeker, Settle,
-    Subscriber, nonzero,
+    BatchSubscriber, Broker, IncomingMessage, Seekable, Seeker, Settle, Subscriber, nonzero,
 };
 use ruststream_fred::context::{PipelineContext, StreamContext, keys};
 use ruststream_fred::stream::prelude::*;
@@ -102,7 +102,9 @@ async fn command(watcher: &ConnectedRedisBroker, name: &'static str, args: Vec<S
 async fn publish(watcher: &ConnectedRedisBroker, key: &str, payload: &str) {
     watcher
         .publisher()
-        .publish(OutgoingMessage::new(key, payload.as_bytes()), None)
+        .message(&raw(payload.as_bytes()))
+        .to(key)
+        .publish()
         .await
         .expect("publish");
 }

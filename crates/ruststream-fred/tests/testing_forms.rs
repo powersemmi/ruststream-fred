@@ -8,14 +8,14 @@
 
 #![cfg(feature = "testing")]
 
+use crate::raw_message::raw;
+use ruststream::runtime::PublishExt;
 use std::time::Duration;
 
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use ruststream::testing::InProcess;
-use ruststream::{
-    IncomingMessage, OutgoingMessage, PublishPolicy, Publisher, Subscriber, SubscriptionSource,
-};
+use ruststream::{IncomingMessage, PublishPolicy, Subscriber, SubscriptionSource};
 use ruststream_fred::{
     ConnectedRedisBroker, RedisBroker, RedisList, RedisListPublish, RedisPubSub,
     RedisPubSubPublish, RedisStream,
@@ -49,7 +49,9 @@ async fn a_stream_publish_to_a_key_a_list_reads_breaks_the_list_read() {
 
     broker
         .publisher()
-        .publish(OutgoingMessage::new("jobs", b"x"), None)
+        .message(&raw(b"x"))
+        .to("jobs")
+        .publish()
         .await
         .expect("XADD creates a stream under a name nothing holds yet");
 
@@ -73,7 +75,9 @@ async fn a_list_publish_to_a_key_a_stream_reads_is_refused() {
 
     let lists = RedisListPublish::new().pair(&broker).await.expect("pair");
     let err = lists
-        .publish(OutgoingMessage::new("orders", b"x"), None)
+        .message(&raw(b"x"))
+        .to("orders")
+        .publish()
         .await
         .expect_err("LPUSH on a stream key is WRONGTYPE on a server");
     assert!(err.to_string().contains("WRONGTYPE"), "got {err}");
@@ -90,7 +94,9 @@ async fn a_stream_publish_to_a_name_a_channel_reads_reaches_no_subscriber() {
 
     broker
         .publisher()
-        .publish(OutgoingMessage::new("events", b"x"), None)
+        .message(&raw(b"x"))
+        .to("events")
+        .publish()
         .await
         .expect("an XADD under a channel's name is a stream write");
 
@@ -112,7 +118,9 @@ async fn a_channel_publish_to_a_key_a_list_reads_reaches_no_list() {
 
     let channels = RedisPubSubPublish::new().pair(&broker).await.expect("pair");
     channels
-        .publish(OutgoingMessage::new("jobs", b"x"), None)
+        .message(&raw(b"x"))
+        .to("jobs")
+        .publish()
         .await
         .expect("a PUBLISH with no subscriber is taken and delivered to nobody");
 
@@ -129,13 +137,17 @@ async fn a_key_keeps_the_type_its_first_write_gave_it() {
     let broker = connected().await;
     broker
         .publisher()
-        .publish(OutgoingMessage::new("audit", b"x"), None)
+        .message(&raw(b"x"))
+        .to("audit")
+        .publish()
         .await
         .expect("XADD creates the stream");
 
     let lists = RedisListPublish::new().pair(&broker).await.expect("pair");
     let err = lists
-        .publish(OutgoingMessage::new("audit", b"y"), None)
+        .message(&raw(b"y"))
+        .to("audit")
+        .publish()
         .await
         .expect_err("LPUSH on the stream the XADD created is WRONGTYPE");
     assert!(err.to_string().contains("WRONGTYPE"), "got {err}");
@@ -162,21 +174,27 @@ async fn each_form_is_reached_by_its_own_publish() {
 
     broker
         .publisher()
-        .publish(OutgoingMessage::new("orders", b"o"), None)
+        .message(&raw(b"o"))
+        .to("orders")
+        .publish()
         .await
         .expect("XADD");
     RedisListPublish::new()
         .pair(&broker)
         .await
         .expect("pair")
-        .publish(OutgoingMessage::new("jobs", b"j"), None)
+        .message(&raw(b"j"))
+        .to("jobs")
+        .publish()
         .await
         .expect("LPUSH");
     RedisPubSubPublish::new()
         .pair(&broker)
         .await
         .expect("pair")
-        .publish(OutgoingMessage::new("events", b"e"), None)
+        .message(&raw(b"e"))
+        .to("events")
+        .publish()
         .await
         .expect("PUBLISH");
 

@@ -14,6 +14,8 @@
 //! republish-on-nack path, `XAUTOCLAIM` reclaim, builder-set auth, the cluster / sentinel
 //! topologies, and the post-shutdown behaviour of a publisher that outlives the connection.
 
+use crate::raw_message::raw;
+use ruststream::runtime::PublishError;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
@@ -32,8 +34,8 @@ use ruststream::codec::JsonCodec;
 use ruststream::runtime::{PublishExt, RETRY_COUNT_HEADER};
 use ruststream::{
     AckError, BatchSubscriber, Broker, ConnectedBroker, HeaderMap, IncomingMessage, Outgoing,
-    OutgoingMessage, OwnedTransactions, Partitioned, Positioned, Publisher, Seekable, Seeker,
-    Serialized, Settle, Subscribe, Subscriber, TransactionalPublisher,
+    OwnedTransactions, Partitioned, Positioned, Seekable, Seeker, Serialized, Settle, Subscribe,
+    Subscriber, TransactionalPublisher,
 };
 use ruststream_fred::{
     ConnectedRedisBroker, DELIVERY_COUNT_HEADER, DelayedRetry, Framed, IDLE_MS_HEADER, RedisBroker,
@@ -117,10 +119,10 @@ async fn round_trip(broker: &ConnectedRedisBroker, key: &str) {
     headers.insert("content-type", "application/json");
     broker
         .publisher()
-        .publish(
-            OutgoingMessage::new(key, b"hello").with_headers(headers),
-            None,
-        )
+        .message(&raw(b"hello"))
+        .to(key)
+        .with_headers(headers)
+        .publish()
         .await
         .expect("publish");
 
@@ -257,7 +259,9 @@ async fn publisher_errors_after_shutdown() {
     let key = unique_key("post_shutdown");
     let publisher = broker.publisher();
     publisher
-        .publish(OutgoingMessage::new(key.as_str(), b"before"), None)
+        .message(&raw(b"before"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish before shutdown");
 
@@ -265,15 +269,22 @@ async fn publisher_errors_after_shutdown() {
     assert!(closed.connections_closed() > 0);
 
     let err = publisher
-        .publish(OutgoingMessage::new(key.as_str(), b"after"), None)
+        .message(&raw(b"after"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect_err("publishing through a handle aliasing a closed connection must error");
-    assert!(matches!(err.error(), RedisError::ShutDown), "got {err}");
-    let unsent = err
-        .into_message()
-        .expect("a refusal before the body is sealed hands it back");
-    assert_eq!(unsent.name(), key.as_str());
-    assert_eq!(unsent.into_payload().as_ref(), b"after");
+    // A refusal before the body is sealed hands the message back.
+    let PublishError::Publish {
+        source: RedisError::ShutDown,
+        message: Some(unsent),
+    } = &err
+    else {
+        panic!("got {err}");
+    };
+    assert_eq!(unsent.destination(), key.as_str());
+    let (_, payload, _) = unsent.clone().into_parts();
+    assert_eq!(payload.as_deref(), Some(b"after".as_slice()));
 }
 
 // Redis Streams always read through a group, so the bare-string subscriber form needs the
@@ -297,7 +308,9 @@ async fn bare_string_subscription_needs_default_group() {
         .expect("subscribe with the default group");
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key.as_str(), b"hello"), None)
+        .message(&raw(b"hello"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish");
     let mut stream = Box::pin(sub.stream());
@@ -354,7 +367,9 @@ async fn standalone_nack_requeue_republishes_to_same_stream() {
         .expect("subscribe");
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key.as_str(), b"retry-me"), None)
+        .message(&raw(b"retry-me"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish");
 
@@ -398,7 +413,9 @@ async fn standalone_reclaim_picks_up_pending_entries() {
         .expect("subscribe worker");
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key.as_str(), b"orphan"), None)
+        .message(&raw(b"orphan"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish");
     {
@@ -484,7 +501,9 @@ async fn stream_reclaim_reports_the_servers_delivery_count() {
         .expect("subscribe worker");
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key.as_str(), b"stuck"), None)
+        .message(&raw(b"stuck"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish");
     {
@@ -533,7 +552,9 @@ async fn reliable_list_recovery_returns_orphaned_entry() {
 
     broker
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new(key.as_str(), b"job-x"), None)
+        .message(&raw(b"job-x"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("lpush");
 
@@ -590,7 +611,9 @@ async fn delayed_retry_zset_redelivers_after_delay_with_incremented_count() {
         .expect("subscribe");
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key.as_str(), b"retry-me"), None)
+        .message(&raw(b"retry-me"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish");
 
@@ -653,10 +676,10 @@ async fn pubsub_classic_round_trip() {
     let mut headers = HeaderMap::new();
     headers.insert("correlation-id", "xyz-1");
     publisher
-        .publish(
-            OutgoingMessage::new(channel.as_str(), b"hello").with_headers(headers),
-            None,
-        )
+        .message(&raw(b"hello"))
+        .to(channel.as_str())
+        .with_headers(headers)
+        .publish()
         .await
         .expect("publish");
 
@@ -683,10 +706,10 @@ async fn list_codec_envelope_round_trips_headers() {
     // Codec on both ends: the wire value is a readable JSON envelope, headers and payload survive.
     broker
         .list_publisher(RedisListPublish::new().envelope(Framed::new(JsonCodec)))
-        .publish(
-            OutgoingMessage::new(key.as_str(), br#"{"id":1}"#).with_headers(headers),
-            None,
-        )
+        .message(&raw(br#"{"id":1}"#))
+        .to(key.as_str())
+        .with_headers(headers)
+        .publish()
         .await
         .expect("lpush");
 
@@ -725,10 +748,10 @@ async fn a_foreign_list_value_that_begins_with_zeros_arrives_whole() {
     headers.insert("trace-id", "4bf92f35");
     broker
         .list_publisher(RedisListPublish::new())
-        .publish(
-            OutgoingMessage::new(key.as_str(), foreign).with_headers(headers),
-            None,
-        )
+        .message(&raw(foreign))
+        .to(key.as_str())
+        .with_headers(headers)
+        .publish()
         .await
         .expect("lpush");
 
@@ -765,10 +788,10 @@ async fn list_codec_envelope_round_trips_bytes_that_are_not_text() {
 
     broker
         .list_publisher(RedisListPublish::new().envelope(Framed::new(JsonCodec)))
-        .publish(
-            OutgoingMessage::new(key.as_str(), NOT_TEXT).with_headers(headers),
-            None,
-        )
+        .message(&raw(NOT_TEXT))
+        .to(key.as_str())
+        .with_headers(headers)
+        .publish()
         .await
         .expect("lpush");
 
@@ -814,10 +837,10 @@ async fn pubsub_codec_envelope_round_trips_bytes_that_are_not_text() {
     headers.insert("signature", "sig-1");
 
     publisher
-        .publish(
-            OutgoingMessage::new(channel.as_str(), NOT_TEXT).with_headers(headers),
-            None,
-        )
+        .message(&raw(NOT_TEXT))
+        .to(channel.as_str())
+        .with_headers(headers)
+        .publish()
         .await
         .expect("publish");
 
@@ -847,7 +870,9 @@ async fn list_simple_round_trip() {
 
     broker
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new(key.as_str(), b"job-1"), None)
+        .message(&raw(b"job-1"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("lpush");
 
@@ -886,7 +911,9 @@ async fn list_batches_are_capped_at_the_size_they_opened_with() {
     let publisher = broker.list_publisher(RedisListPublish::new());
     for i in 0..COUNT {
         publisher
-            .publish(OutgoingMessage::new(key.as_str(), &[i]), None)
+            .message(&raw([i]))
+            .to(key.as_str())
+            .publish()
             .await
             .expect("lpush");
     }
@@ -924,7 +951,9 @@ async fn list_publisher_ttl_sets_key_expiry() {
 
     broker
         .list_publisher(RedisListPublish::new().ttl(Duration::from_mins(1)))
-        .publish(OutgoingMessage::new(key.as_str(), b"job"), None)
+        .message(&raw(b"job"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("lpush with ttl");
 
@@ -998,7 +1027,9 @@ async fn seek_to_beginning_replays_retained_history() {
     let publisher = broker.publisher();
     for payload in [b"h1".as_slice(), b"h2"] {
         publisher
-            .publish(OutgoingMessage::new(key.as_str(), payload), None)
+            .message(&raw(payload))
+            .to(key.as_str())
+            .publish()
             .await
             .expect("publish");
     }
@@ -1028,7 +1059,9 @@ async fn seek_to_beginning_replays_retained_history() {
         .expect("seek to the end");
     none_within(&mut stream, "after seeking to the end").await;
     publisher
-        .publish(OutgoingMessage::new(key.as_str(), b"h3"), None)
+        .message(&raw(b"h3"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish after the seek");
     let live = next(&mut stream).await.expect("delivery after the seek");
@@ -1072,7 +1105,9 @@ async fn a_seek_moves_the_whole_group() {
 
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key.as_str(), b"g1"), None)
+        .message(&raw(b"g1"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish");
 
@@ -1124,7 +1159,9 @@ async fn a_seek_leaves_the_pending_list_alone() {
 
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key.as_str(), b"in-flight"), None)
+        .message(&raw(b"in-flight"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish");
     {
@@ -1185,7 +1222,9 @@ async fn cluster_seek_replays_history() {
 
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key.as_str(), b"c1"), None)
+        .message(&raw(b"c1"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish");
 
@@ -1245,7 +1284,9 @@ async fn borrowed_commit_is_one_exec_block() {
     publisher.begin_transaction().await.expect("begin");
     for payload in [b"t1".as_slice(), b"t2", b"t3"] {
         publisher
-            .publish(OutgoingMessage::new(key.as_str(), payload), None)
+            .message(&raw(payload))
+            .to(key.as_str())
+            .publish()
             .await
             .expect("buffer");
     }
@@ -1281,11 +1322,15 @@ async fn list_reliable_round_trip_with_ack() {
 
     let publisher = broker.list_publisher(RedisListPublish::new());
     publisher
-        .publish(OutgoingMessage::new(key.as_str(), b"job-a"), None)
+        .message(&raw(b"job-a"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("lpush a");
     publisher
-        .publish(OutgoingMessage::new(key.as_str(), b"job-b"), None)
+        .message(&raw(b"job-b"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("lpush b");
 
@@ -1321,7 +1366,9 @@ async fn stream_start_id_decides_where_a_new_group_begins() {
     let publisher = broker.publisher();
     for payload in [b"s1".as_slice(), b"s2"] {
         publisher
-            .publish(OutgoingMessage::new(key.as_str(), payload), None)
+            .message(&raw(payload))
+            .to(key.as_str())
+            .publish()
             .await
             .expect("publish");
     }
@@ -1362,7 +1409,9 @@ async fn stream_start_id_decides_where_a_new_group_begins() {
     none_within(&mut fresh, "a default-start group over an existing stream").await;
 
     publisher
-        .publish(OutgoingMessage::new(key.as_str(), b"s3"), None)
+        .message(&raw(b"s3"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish after the group exists");
     let live = next(&mut fresh)
@@ -1392,7 +1441,9 @@ async fn stream_drop_acks_the_entry_without_appending_a_copy() {
         .expect("subscribe");
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key.as_str(), b"poison"), None)
+        .message(&raw(b"poison"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish");
 
@@ -1430,7 +1481,9 @@ async fn reliable_list_requeues_to_the_queue_and_drops_off_both_lists() {
 
     broker
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new(key.as_str(), b"job"), None)
+        .message(&raw(b"job"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("lpush");
 
@@ -1492,7 +1545,9 @@ async fn reliable_list_claims_on_the_processing_key_the_descriptor_names() {
 
     broker
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new(key.as_str(), b"job"), None)
+        .message(&raw(b"job"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("lpush");
 
@@ -1572,7 +1627,9 @@ async fn list_recovery_ttl_arms_an_expiry_on_the_tracking_key() {
 
         broker
             .list_publisher(RedisListPublish::new())
-            .publish(OutgoingMessage::new(key.as_str(), b"job"), None)
+            .message(&raw(b"job"))
+            .to(key.as_str())
+            .publish()
             .await
             .expect("lpush");
 
@@ -1675,7 +1732,9 @@ async fn delay_queue_ttl_arms_an_expiry_on_the_zset() {
             .expect("subscribe");
         broker
             .publisher()
-            .publish(OutgoingMessage::new(key.as_str(), b"later"), None)
+            .message(&raw(b"later"))
+            .to(key.as_str())
+            .publish()
             .await
             .expect("publish");
 
@@ -1734,7 +1793,9 @@ async fn a_cluster_refuses_both_kinds_of_transaction() {
         .await
         .expect("subscribe");
     publisher
-        .publish(OutgoingMessage::new(key.as_str(), b"direct"), None)
+        .message(&raw(b"direct"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish");
     let mut stream = Box::pin(sub.stream());
@@ -1768,7 +1829,9 @@ async fn a_broker_over_an_adopted_pool_serves_both_transports() {
     let mut stream = Box::pin(sub.stream());
     broker
         .pubsub_publisher(RedisPubSubPublish::new())
-        .publish(OutgoingMessage::new(channel.as_str(), b"adopted"), None)
+        .message(&raw(b"adopted"))
+        .to(channel.as_str())
+        .publish()
         .await
         .expect("publish");
     let msg = next(&mut stream).await.expect("delivery");
@@ -1813,7 +1876,9 @@ async fn stream_batches_cost_one_read_each() {
     let publisher = broker.publisher();
     for i in 0..COUNT {
         publisher
-            .publish(OutgoingMessage::new(key.as_str(), &[i]), None)
+            .message(&raw([i]))
+            .to(key.as_str())
+            .publish()
             .await
             .expect("publish");
     }
@@ -1871,7 +1936,9 @@ async fn a_stream_without_a_delay_queue_refuses_to_hold_a_message_back() {
         .expect("subscribe");
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key.as_str(), b"later"), None)
+        .message(&raw(b"later"))
+        .to(key.as_str())
+        .publish()
         .await
         .expect("publish");
 
@@ -1929,7 +1996,9 @@ async fn a_reliable_list_on_a_cluster_needs_its_two_keys_on_one_slot() {
     let tagged = format!("{{{}}}", unique_key("cluster_list"));
     broker
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new(tagged.as_str(), b"job"), None)
+        .message(&raw(b"job"))
+        .to(tagged.as_str())
+        .publish()
         .await
         .expect("lpush");
     let mut sub = broker
@@ -1945,7 +2014,9 @@ async fn a_reliable_list_on_a_cluster_needs_its_two_keys_on_one_slot() {
     let plain = unique_key("cluster_list_simple");
     broker
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new(plain.as_str(), b"job"), None)
+        .message(&raw(b"job"))
+        .to(plain.as_str())
+        .publish()
         .await
         .expect("lpush");
     let mut simple = broker
@@ -1988,7 +2059,9 @@ async fn a_reclaim_counts_the_entries_behind_those_in_flight() {
     for body in [b"1", b"2", b"3", b"4"] {
         broker
             .publisher()
-            .publish(OutgoingMessage::new(key.as_str(), body), None)
+            .message(&raw(body))
+            .to(key.as_str())
+            .publish()
             .await
             .expect("publish");
         // Taken by a worker that never settles it.

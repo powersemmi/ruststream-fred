@@ -10,6 +10,8 @@
 //! just test-brokers
 //! ```
 
+use crate::raw_message::raw;
+use ruststream::runtime::PublishExt;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,8 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fred::interfaces::PubsubInterface;
 use futures::StreamExt;
 use ruststream::{
-    AckError, Broker, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher,
-    Settle, Subscriber,
+    AckError, Broker, ConnectedBroker, HeaderMap, IncomingMessage, Settle, Subscriber,
 };
 use ruststream_fred::{
     ConnectedRedisBroker, PubSubMode, RedisBroker, RedisPubSub, RedisPubSubPattern,
@@ -118,7 +119,9 @@ async fn pattern_count(broker: &ConnectedRedisBroker) -> u64 {
 async fn publish(broker: &ConnectedRedisBroker, policy: RedisPubSubPublish, channel: &str) {
     broker
         .pubsub_publisher(policy)
-        .publish(OutgoingMessage::new(channel, b"hello"), None)
+        .message(&raw(b"hello"))
+        .to(channel)
+        .publish()
         .await
         .expect("publish");
 }

@@ -7,6 +7,7 @@
 #![allow(clippy::future_not_send)]
 #![cfg(feature = "testing")]
 
+use crate::raw_message::raw;
 use std::error::Error;
 use std::pin::pin;
 use std::time::{Duration, Instant};
@@ -15,9 +16,7 @@ use fred::interfaces::{ClientLike, StreamsInterface};
 use fred::types::{ClusterHash, CustomCommand, Value};
 use futures::{StreamExt, poll};
 use ruststream::testing::TestApp;
-use ruststream::{
-    ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
-};
+use ruststream::{ConnectedBroker, IncomingMessage, Settle, Subscriber};
 use ruststream_fred::stream::prelude::*;
 use ruststream_fred::{ConnectedRedisBroker, RedisSubscriber};
 use tokio::time::{sleep, timeout};
@@ -398,9 +397,7 @@ async fn live_a_flush_with_questions_held_up_is_repeated_on_another_connection()
     let _: () = pool.xgroup_create(key, "workers", "0", true).await?;
     let publisher = direct.publisher();
     for _ in 0..FLUSHED {
-        publisher
-            .publish(OutgoingMessage::new(key, b"1"), None)
-            .await?;
+        publisher.message(&raw(b"1")).to(key).publish().await?;
     }
     let proxy = Proxy::start(&url).await;
     proxy.stall_one_after("XPENDING", FLUSHED / 2);

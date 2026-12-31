@@ -128,8 +128,13 @@ async fn review(refund: &Refund, ctx: &mut Context<'_>) -> HandlerOutcome {
 // --8<-- [start:app]
 #[ruststream::app]
 fn app() -> impl App<State = Clients> {
+    service(Clients::default())
+}
+
+// The clients are a parameter, so a test starts the same app with its own.
+fn service(clients: Clients) -> impl App<State = Clients> {
     RustStream::new(AppInfo::new("refunds", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(Clients::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(clients))
         .with_broker(RedisBroker::standalone("redis://localhost:6379"), |b| {
             // Five deliveries of one refund, the first included; then the dead-letter stream.
             b.include(process_refund)
@@ -153,7 +158,7 @@ mod tests {
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_fred::stream::prelude::*;
 
-    use super::{BACKOFF, Clients, Processor, Refund, app};
+    use super::{BACKOFF, Clients, Processor, Refund, app, service};
 
     fn refund(id: u64) -> Refund {
         Refund {
@@ -174,7 +179,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_busy_processor_is_asked_again_after_the_backoff() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_processor(1, false)).await?;
+        let tb = TestApp::start(service(with_processor(1, false))).await?;
 
         tb.broker::<RedisBroker>()
             .message(&refund(1))
@@ -205,7 +210,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_silent_processor_sends_the_refund_to_the_dead_letters() -> Result<(), Box<dyn Error>>
     {
-        let tb = TestApp::with_state(app(), |_| with_processor(0, true)).await?;
+        let tb = TestApp::start(service(with_processor(0, true))).await?;
 
         tb.broker::<RedisBroker>()
             .message(&refund(2))
@@ -256,7 +261,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_claiming_subscription_caps_on_the_server_count() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_processor(0, true)).await?;
+        let tb = TestApp::start(service(with_processor(0, true))).await?;
 
         tb.broker::<RedisBroker>()
             .message(&refund(4))
