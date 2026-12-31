@@ -865,12 +865,10 @@ fn bare_reclaim_dead_app(url: &str) -> impl App<State = ()> {
     })
 }
 
-// A dead letter carries headers, which `NoOp` cannot write, and the delivery is acknowledged before
-// the copy is published: the entry is lost, with a warning. The core changes this with
-// powersemmi/ruststream#843, and these two bodies change with it.
-
-/// Three deliveries of a claiming entry, then no dead letter and no entry.
-async fn a_claiming_dead_letter_of_no_op_is_lost(tb: TestApp<()>) -> Result<(), Box<dyn Error>> {
+/// Three deliveries of a claiming entry, then its payload in the dead letter and no entry.
+async fn a_claiming_dead_letter_of_no_op_keeps_the_payload(
+    tb: TestApp<()>,
+) -> Result<(), Box<dyn Error>> {
     let redis = tb.broker::<RedisBroker>();
     redis.message(&Bare { id: 1 }).publish().await?;
     arrives_after!(tb, "hold.bare", SHORT, 2);
@@ -878,13 +876,18 @@ async fn a_claiming_dead_letter_of_no_op_is_lost(tb: TestApp<()>) -> Result<(), 
     // Past `min_idle`, when a pending entry would have come back.
     tb.advance(MIN_IDLE + SLACK).await?;
     redis.subscriber("hold.bare").assert_called(3);
-    redis.published::<Bare>("hold.bare.dead").assert_called(0);
+    redis
+        .published::<Bare>("hold.bare.dead")
+        .assert_called_once()
+        .with(&Bare { id: 1 });
     tb.shutdown().await?;
     Ok(())
 }
 
-/// Counts two and three of a reclaimed entry, then no dead letter and no entry.
-async fn a_reclaim_dead_letter_of_no_op_is_lost(tb: TestApp<()>) -> Result<(), Box<dyn Error>> {
+/// Counts two and three of a reclaimed entry, then its payload in the dead letter and no entry.
+async fn a_reclaim_dead_letter_of_no_op_keeps_the_payload(
+    tb: TestApp<()>,
+) -> Result<(), Box<dyn Error>> {
     let redis = tb.broker::<RedisBroker>();
     redis
         .message(&Seed {
@@ -898,21 +901,22 @@ async fn a_reclaim_dead_letter_of_no_op_is_lost(tb: TestApp<()>) -> Result<(), B
     redis.subscriber("hold.bare.again").assert_called(2);
     redis
         .published::<Bare>("hold.bare.again.dead")
-        .assert_called(0);
+        .assert_called_once()
+        .with(&Bare { id: 1 });
     tb.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn no_op_loses_the_dead_letter_in_process() -> Result<(), Box<dyn Error>> {
+async fn no_op_keeps_the_payload_in_the_dead_letter_in_process() -> Result<(), Box<dyn Error>> {
     let tb = TestApp::start(bare_dead_app("redis://localhost:6379")).await?;
-    a_claiming_dead_letter_of_no_op_is_lost(tb).await?;
+    a_claiming_dead_letter_of_no_op_keeps_the_payload(tb).await?;
     let tb = TestApp::start(bare_reclaim_dead_app("redis://localhost:6379")).await?;
-    a_reclaim_dead_letter_of_no_op_is_lost(tb).await
+    a_reclaim_dead_letter_of_no_op_keeps_the_payload(tb).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_no_op_loses_the_dead_letter() -> Result<(), Box<dyn Error>> {
+async fn live_no_op_keeps_the_payload_in_the_dead_letter() -> Result<(), Box<dyn Error>> {
     let (Some(claiming), Some(reclaim)) =
         (live::url("REDIS_84_TEST_URL"), live::url("REDIS_TEST_URL"))
     else {
@@ -920,10 +924,10 @@ async fn live_no_op_loses_the_dead_letter() -> Result<(), Box<dyn Error>> {
     };
     clear_keys(&claiming, &["bare"]).await?;
     let tb = TestApp::start_live(bare_dead_app(&claiming)).await?;
-    a_claiming_dead_letter_of_no_op_is_lost(tb).await?;
+    a_claiming_dead_letter_of_no_op_keeps_the_payload(tb).await?;
     clear_keys(&reclaim, &["seed", "bare.again"]).await?;
     let tb = TestApp::start_live(bare_reclaim_dead_app(&reclaim)).await?;
-    a_reclaim_dead_letter_of_no_op_is_lost(tb).await
+    a_reclaim_dead_letter_of_no_op_keeps_the_payload(tb).await
 }
 
 pub(crate) async fn connect(url: &str) -> Result<ConnectedRedisBroker, Box<dyn Error>> {

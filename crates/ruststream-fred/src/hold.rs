@@ -31,7 +31,8 @@ use renewal::{Answer, Answers, Renewal, Way};
 /// What a subscription that cannot hold loses, for the warning.
 pub(crate) const UNHELD: &str = "the delay rounds up to min_idle on a claiming subscription, and \
                                  a retry on a reclaim one is a copy that starts the delivery count \
-                                 over";
+                                 over; through an envelope without headers no copy is made: the \
+                                 entry stays pending and comes back after min_idle";
 
 /// Whether the server turned a command down for want of a right, which a repeat cannot change.
 /// A script's own refusal is worded apart from a command's, and differently before 7.0.

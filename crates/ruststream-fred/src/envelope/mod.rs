@@ -156,6 +156,11 @@ pub trait Envelope: Clone + Debug + Send + Sync + 'static {
     /// reports.
     const CONTENT_TYPE: &'static str;
 
+    /// Whether this layout carries headers. An envelope of a service whose value has no room for
+    /// them sets this to `false`: a retry copy, a dead letter and a publish layer through it then
+    /// behave as through [`NoOp`].
+    const CARRIES_HEADERS: bool = true;
+
     /// Where the payload lies in `value`, found without reading the headers.
     fn locate(&self, value: &[u8]) -> Location;
 

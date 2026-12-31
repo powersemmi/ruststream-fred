@@ -670,6 +670,7 @@ impl<Env: Envelope> RedisSubscriber<Env> {
 impl<Env: Envelope> Subscriber for RedisSubscriber<Env> {
     type Message = RedisMessage<Env>;
     type Error = RedisError;
+    const READS_HEADERS: bool = Env::CARRIES_HEADERS;
     const DELIVERS_BATCHES: bool = true;
 
     /// Yields one message per entry, refilling from Redis when the local buffer drains.

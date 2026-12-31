@@ -82,7 +82,7 @@ redis-cli XADD orders '*' id 1 email ann@example.com
 
 Тело без заголовков может нести метку там, где её несёт кадр. Такое тело записывается в кадре, поэтому читается без изменений.
 
-[Конверт](../components/subscriptions/envelopes.md), указанный в политике публикации, задаёт другое устройство значения.
+[Конверт](../components/subscriptions/envelopes/index.md), указанный в политике публикации, задаёт другое устройство значения.
 [`Framed`](api:ruststream_fred::envelope::Framed) с `JsonCodec` пишет документ JSON, и почтовый сервис извлекает объект JSON:
 
 ```bash

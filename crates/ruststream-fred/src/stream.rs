@@ -28,7 +28,8 @@ use std::time::Duration;
 use ruststream::asyncapi::Bindings;
 use ruststream::runtime::IntoSource;
 use ruststream::{
-    AddressedCopies, RedeliveryAddress, RedeliveryAddressed, RetryDeclaration, SubscriptionSource,
+    AddressedCopies, Counted, CountsDeliveries, RedeliveryAddress, RedeliveryAddressed,
+    RetryDeclaration, SubscriptionSource,
 };
 
 #[cfg(feature = "asyncapi")]
@@ -36,6 +37,7 @@ use crate::asyncapi;
 use crate::broker::ConnectedRedisBroker;
 use crate::delay::{DelayConfig, DelayedRetry};
 use crate::envelope::{Envelope, EnvelopeChoice, Inherited};
+use crate::uncounted::{headed, payload_alone};
 use crate::{error::RedisError, subscriber::RedisSubscriber};
 
 /// This form's publish policy, [`RedisPublish`](struct@crate::RedisPublish), under the mount-site
@@ -754,7 +756,7 @@ where
 {
     type Subscriber = RedisSubscriber<Env::Envelope>;
     /// A retry copy is an `XADD` this process makes, and the stream key is where it goes.
-    type Copies = AddressedCopies;
+    type Copies = Counted<AddressedCopies>;
 
     fn name(&self) -> &str {
         self.key()
@@ -774,6 +776,37 @@ where
     #[cfg(feature = "asyncapi")]
     fn channel_bindings(&self) -> Bindings {
         self.describe(asyncapi::Envelope::of::<Env::Envelope>())
+    }
+}
+
+/// Redis counts the deliveries of a claiming or reclaiming stream, and nothing else counts.
+impl<BrokerEnv, Env> CountsDeliveries<ConnectedRedisBroker<BrokerEnv>> for RedisStream<Env>
+where
+    BrokerEnv: Envelope,
+    Env: EnvelopeChoice<BrokerEnv>,
+{
+    fn uncounted(&self) -> Option<&'static str> {
+        match self.mode {
+            ReadMode::Claiming { .. } | ReadMode::Reclaim { .. } => None,
+            ReadMode::Fresh => Some(
+                if <<Env as EnvelopeChoice<BrokerEnv>>::Envelope as Envelope>::CARRIES_HEADERS {
+                    headed!(
+                        "Redis keeps no count for a stream read with `RedisStream::new`, which \
+                         hands a new entry out once",
+                        "Read it with `RedisStream::claiming` or `RedisStream::reclaim`, where \
+                         Redis counts, or name a publisher that writes headers with \
+                         `.out_retry(policy)`"
+                    )
+                } else {
+                    payload_alone!(
+                        "Redis keeps no count for a stream read with `RedisStream::new`",
+                        "Read the stream with `RedisStream::claiming` or `RedisStream::reclaim`, \
+                         where Redis counts, or give it an envelope with headers, which its \
+                         producers write too"
+                    )
+                },
+            ),
+        }
     }
 }
 

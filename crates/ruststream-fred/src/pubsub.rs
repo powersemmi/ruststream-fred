@@ -33,10 +33,11 @@ use futures::stream::unfold;
 use ruststream::asyncapi::Bindings;
 use ruststream::runtime::IntoSource;
 use ruststream::{
-    AckError, AddressedCopies, BatchStream, BatchSubscriber, BufferedSubscriber, FromFramework,
-    HeaderMap, IncomingMessage, Lend, NamedCopies, OutgoingMessage, PairError, Partitioned,
-    PublishMessageError, PublishOutcome, PublishPolicy, Publisher, RedeliveryAddress,
-    RedeliveryAddressed, RetryDeclaration, Settle, Subscriber, SubscriptionSource,
+    AckError, AddressedCopies, BatchStream, BatchSubscriber, BufferedSubscriber, Counted,
+    CountsDeliveries, FromFramework, HeaderMap, IncomingMessage, Lend, NamedCopies,
+    OutgoingMessage, PairError, Partitioned, PublishMessageError, PublishOutcome, PublishPolicy,
+    Publisher, RedeliveryAddress, RedeliveryAddressed, RetryDeclaration, Settle, Subscriber,
+    SubscriptionSource,
 };
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::Receiver;
@@ -53,6 +54,7 @@ use crate::pipeline::{PubSubForm, Round, RoundMessage, Window};
 use crate::publisher::joins_round;
 use crate::redirect;
 use crate::resubscribe::Resubscribing;
+use crate::uncounted::{headed, payload_alone};
 use crate::{error::RedisError, message::PARTITION_KEY_HEADER};
 
 /// This form's publish policy, [`RedisPubSubPublish`], under the mount-site name every form gives
@@ -631,7 +633,7 @@ where
     type Subscriber = RedisPubSubSubscriber<Env::Envelope>;
     /// Pub/Sub cannot acknowledge, so every retry is a copy this process publishes, and the
     /// channel is where it goes.
-    type Copies = AddressedCopies;
+    type Copies = Counted<AddressedCopies>;
 
     fn name(&self) -> &str {
         self.channel()
@@ -651,6 +653,27 @@ where
     #[cfg(feature = "asyncapi")]
     fn channel_bindings(&self) -> Bindings {
         self.describe(crate::asyncapi::Envelope::of::<Env::Envelope>())
+    }
+}
+
+/// A channel keeps no count in any mode.
+impl<BrokerEnv, Env> CountsDeliveries<ConnectedRedisBroker<BrokerEnv>> for RedisPubSub<Env>
+where
+    BrokerEnv: Envelope,
+    Env: EnvelopeChoice<BrokerEnv>,
+{
+    fn uncounted(&self) -> Option<&'static str> {
+        Some(
+            if <<Env as EnvelopeChoice<BrokerEnv>>::Envelope as Envelope>::CARRIES_HEADERS {
+                headed!("Redis delivers a Pub/Sub message once and counts nothing")
+            } else {
+                payload_alone!(
+                    "Redis delivers a Pub/Sub message once and counts nothing",
+                    "A channel has no mode in which Redis counts: give it an envelope with \
+                     headers, which its producers write too"
+                )
+            },
+        )
     }
 }
 
@@ -691,7 +714,7 @@ where
     Env: EnvelopeChoice<BrokerEnv>,
 {
     type Subscriber = RedisPubSubSubscriber<Env::Envelope>;
-    type Copies = NamedCopies;
+    type Copies = Counted<NamedCopies>;
 
     fn name(&self) -> &str {
         self.pattern()
@@ -707,6 +730,27 @@ where
     #[cfg(feature = "asyncapi")]
     fn channel_bindings(&self) -> Bindings {
         Self::describe(crate::asyncapi::Envelope::of::<Env::Envelope>())
+    }
+}
+
+/// A channel keeps no count in any mode.
+impl<BrokerEnv, Env> CountsDeliveries<ConnectedRedisBroker<BrokerEnv>> for RedisPubSubPattern<Env>
+where
+    BrokerEnv: Envelope,
+    Env: EnvelopeChoice<BrokerEnv>,
+{
+    fn uncounted(&self) -> Option<&'static str> {
+        Some(
+            if <<Env as EnvelopeChoice<BrokerEnv>>::Envelope as Envelope>::CARRIES_HEADERS {
+                headed!("Redis delivers a Pub/Sub message once and counts nothing")
+            } else {
+                payload_alone!(
+                    "Redis delivers a Pub/Sub message once and counts nothing",
+                    "A channel has no mode in which Redis counts: give it an envelope with \
+                     headers, which its producers write too"
+                )
+            },
+        )
     }
 }
 
@@ -734,6 +778,7 @@ impl<Env: Envelope> RedisPubSubSubscriber<Env> {
 impl<Env: Envelope> Subscriber for RedisPubSubSubscriber<Env> {
     type Message = RedisPubSubMessage<Env>;
     type Error = RedisError;
+    const READS_HEADERS: bool = <PubSubWire<Env> as Subscriber>::READS_HEADERS;
     const DELIVERS_BATCHES: bool = true;
 
     /// Yields one message per Pub/Sub delivery.
@@ -972,6 +1017,7 @@ fn to_message<Env: Envelope>(
 impl<Env: Envelope> Subscriber for PubSubWire<Env> {
     type Message = RedisPubSubMessage<Env>;
     type Error = RedisError;
+    const READS_HEADERS: bool = Env::CARRIES_HEADERS;
 
     fn stream(&mut self) -> impl Stream<Item = Result<Self::Message, Self::Error>> + Send + '_ {
         let (envelope, pool, tap, name) =
@@ -1285,6 +1331,10 @@ impl<Env: Envelope> Publisher for RedisPubSubPublisher<Env> {
     /// reaches sharded subscribers. What a call site still says is the partition key, framed into
     /// the payload with the message's other headers.
     type Options = RedisPublishOptions;
+
+    fn carries_headers(&self, _destination: &str) -> bool {
+        Env::CARRIES_HEADERS
+    }
 
     async fn send<'msg>(
         &self,

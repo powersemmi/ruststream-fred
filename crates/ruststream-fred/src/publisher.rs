@@ -472,6 +472,16 @@ impl<Env: Envelope> Publisher for RedisDefaultPublisher<Env> {
     /// whichever family the name is written in.
     type Options = RedisPublishOptions;
 
+    /// The answer of the envelope the name is written in: the one a subscription recorded for it,
+    /// else the broker's.
+    fn carries_headers(&self, destination: &str) -> bool {
+        self.core
+            .routes()
+            .route(destination)
+            .framing()
+            .carries_headers(&self.envelope)
+    }
+
     async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
@@ -720,6 +730,10 @@ impl<Env: Envelope> Publisher for RedisPublisher<Env> {
     /// both (`*` and no trim); the stream key is the message's name, not a setting. What is left
     /// to a call site is the partition key, which leaves as an entry field like any other header.
     type Options = RedisPublishOptions;
+
+    fn carries_headers(&self, _destination: &str) -> bool {
+        Env::CARRIES_HEADERS
+    }
 
     async fn send<'msg>(
         &self,

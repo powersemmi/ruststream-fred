@@ -21,7 +21,7 @@ The rest of the extension is the descriptor's own settings.
 | `pubsub` | `mode` (`classic` or `sharded`), `pattern`, `envelope` |
 
 A [`RedisPubSubPattern`](../pubsub/pattern.md) channel reports `pattern: true`, so a reader knows the address is a glob and not a channel to publish to.
-`envelope.contentType` is the media type of the value the [envelope](../subscriptions/envelopes.md) writes: `application/octet-stream` for a binary frame, the codec's media type for a codec document.
+`envelope.contentType` is the media type of the value the [envelope](../subscriptions/envelopes/index.md) writes: `application/octet-stream` for a binary frame, the codec's media type for a codec document.
 A setting the descriptor leaves to the broker, such as a consumer name it did not set, stays out.
 
 ## Example

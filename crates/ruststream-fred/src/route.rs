@@ -33,6 +33,15 @@ impl Route {
         framing: Framing::Own,
     };
 
+    /// The envelope the name is written in.
+    pub(crate) const fn framing(&self) -> Framing {
+        match self {
+            Self::Stream { framing } | Self::List { framing } | Self::Channel { framing, .. } => {
+                *framing
+            }
+        }
+    }
+
     /// What a name written this way is, for the refusal that names two of them.
     const fn noun(&self) -> &'static str {
         match self {

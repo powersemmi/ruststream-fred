@@ -22,6 +22,7 @@ An entry a crashed worker took and never settled counts towards the cap, althoug
 A [retry](./index.md) keeps the entry, so the count goes on from delivery to delivery, and the wait of a [`retry_after`](./retry-after.md#a-held-entry) adds nothing to it.
 A reclaiming read that found entries issues one `XPENDING` to learn their counts.
 Every other subscription has no count from Redis, and its cap counts through the runtime's retry-count header instead.
+Through an envelope without headers there is none, and [a cap above one is refused](../subscriptions/envelopes/without-headers.md#a-cap-needs-a-count).
 
 ## Example
 

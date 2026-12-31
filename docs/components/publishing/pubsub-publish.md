@@ -14,7 +14,7 @@ import TabItem from '@theme/TabItem';
 The message's name is the channel.
 [`mode`](api:ruststream_fred::pubsub::RedisPubSubPublish::mode) picks the command: [`PubSubMode::Classic`](api:ruststream_fred::pubsub::PubSubMode), the default, sends `PUBLISH`, and `PubSubMode::Sharded` sends `SPUBLISH` to the channel's slot.
 The mode matches the subscribers': a sharded message reaches only [`SSUBSCRIBE` subscriptions](../pubsub/pubsub-mode.md).
-Headers travel beside the payload in the broker's [envelope](../subscriptions/envelopes.md).
+Headers travel beside the payload in the broker's [envelope](../subscriptions/envelopes/index.md).
 [`envelope`](api:ruststream_fred::pubsub::RedisPubSubPublish::envelope) names another, such as a JSON document readable as text; the subscribers read the same envelope.
 A payload that is not text is published byte for byte either way.
 

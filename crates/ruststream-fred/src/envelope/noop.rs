@@ -10,8 +10,12 @@ use super::{Envelope, Location, SealError};
 /// A delivery read through `NoOp` carries none of the message's headers; the headers a stream read
 /// itself reports, the delivery count and the idle time of a claiming read, stay. A publish through
 /// it that carries a header fails with an error naming the header and the destination, instead of
-/// losing the header: a retry copy the runtime publishes carries its retry count in a header, so
-/// a retry through a `NoOp` policy fails the same way. On a stream the payload is the field `_payload`.
+/// losing the header. A retry works, and the message comes back as the payload alone.
+/// `max_attempts(1)` and a `dead_letter(..)` on its own allow one attempt, which needs no count,
+/// and the dead letter receives the payload. A cap above one needs a count, which only a
+/// [`claiming`](crate::RedisStream::claiming) or [`reclaim`](crate::RedisStream::reclaim) stream
+/// keeps here: elsewhere the service does not start. On a stream the payload is the field
+/// `_payload`.
 ///
 /// # Examples
 ///
@@ -49,6 +53,7 @@ pub struct NoOp;
 
 impl Envelope for NoOp {
     const CONTENT_TYPE: &'static str = "application/octet-stream";
+    const CARRIES_HEADERS: bool = false;
 
     fn locate(&self, _value: &[u8]) -> Location {
         Location::Bare
