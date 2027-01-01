@@ -18,8 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fred::interfaces::PubsubInterface;
 use futures::StreamExt;
 use ruststream::{
-    AckError, Broker, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher,
-    Settle, Subscriber,
+    AckError, Broker, ConnectedBroker, HeaderMap, IncomingMessage, Settle, Subscriber,
 };
 use ruststream_fred::{
     ConnectedRedisBroker, PubSubMode, RedisBroker, RedisPubSub, RedisPubSubPattern,
@@ -27,6 +26,9 @@ use ruststream_fred::{
 };
 
 use crate::live;
+
+use crate::raw::Raw;
+use ruststream::runtime::PublishExt;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -118,7 +120,9 @@ async fn pattern_count(broker: &ConnectedRedisBroker) -> u64 {
 async fn publish(broker: &ConnectedRedisBroker, policy: RedisPubSubPublish, channel: &str) {
     broker
         .pubsub_publisher(policy)
-        .publish(OutgoingMessage::new(channel, b"hello"), None)
+        .message(&Raw::new(b"hello"))
+        .to(channel)
+        .publish()
         .await
         .expect("publish");
 }

@@ -735,6 +735,8 @@ impl<Env: Envelope> Subscriber for RedisPubSubSubscriber<Env> {
     type Message = RedisPubSubMessage<Env>;
     type Error = RedisError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     /// Yields one message per Pub/Sub delivery.
     ///
     /// # Cancel safety

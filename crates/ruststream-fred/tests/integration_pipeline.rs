@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fred::clients::Pool;
 use fred::interfaces::{ClientLike, KeysInterface, ListInterface, StreamsInterface};
 use fred::types::{ClusterHash, CustomCommand};
-use ruststream::{Broker, ConnectedBroker, OutgoingMessage, Publisher};
+use ruststream::{Broker, ConnectedBroker};
 use ruststream_fred::context::{PipelineContext, keys};
 use ruststream_fred::pipeline::{Bindable, InRound, RedisPipeline};
 use ruststream_fred::prelude::*;
@@ -26,6 +26,9 @@ use ruststream_fred::{ConnectedRedisBroker, DelayedRetry, RedisListPublish, Redi
 use serde::{Deserialize, Serialize};
 
 use crate::live;
+
+use crate::raw::Raw;
+use ruststream::runtime::PublishExt;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -297,17 +300,23 @@ async fn run_window(url: &str, base: &'static str, app: RustStream) {
         .expect("encode");
         if on_list {
             list_publisher
-                .publish(OutgoingMessage::new(stream.as_str(), &body), None)
+                .message(&Raw::new(&body))
+                .to(stream.as_str())
+                .publish()
                 .await
                 .expect("publish");
         } else if on_channel {
             channel_publisher
-                .publish(OutgoingMessage::new(target.as_str(), &body), None)
+                .message(&Raw::new(&body))
+                .to(target.as_str())
+                .publish()
                 .await
                 .expect("publish");
         } else {
             stream_publisher
-                .publish(OutgoingMessage::new(stream.as_str(), &body), None)
+                .message(&Raw::new(&body))
+                .to(stream.as_str())
+                .publish()
                 .await
                 .expect("publish");
         }
@@ -411,7 +420,9 @@ async fn a_retry_whose_write_fails_is_not_acknowledged() {
     .expect("encode");
     watcher
         .publisher()
-        .publish(OutgoingMessage::new(stream.as_str(), &body), None)
+        .message(&Raw::new(&body))
+        .to(stream.as_str())
+        .publish()
         .await
         .expect("publish");
 
@@ -608,7 +619,9 @@ async fn bound_publishes_and_replies_in_the_round_follow_the_outcome() {
         })
         .expect("encode");
         publisher
-            .publish(OutgoingMessage::new(stream.as_str(), &body), None)
+            .message(&Raw::new(&body))
+            .to(stream.as_str())
+            .publish()
             .await
             .expect("publish");
     }

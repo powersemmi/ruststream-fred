@@ -18,9 +18,7 @@ use fred::types::{ClusterHash, CustomCommand, Value};
 use futures::{Stream, StreamExt};
 use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::testing::{InProcess, TestApp};
-use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
-};
+use ruststream::{Broker, ConnectedBroker, IncomingMessage, Publisher, Settle, Subscriber};
 use ruststream_fred::context::{StreamContext, keys};
 use ruststream_fred::stream::prelude::*;
 use ruststream_fred::{
@@ -292,6 +290,9 @@ use commands::{
     app, bare, bare_again, overdue_app, reclaim_app, replayed_app, windowed_app,
     windowed_reclaim_app,
 };
+
+use crate::raw::Raw;
+use ruststream::runtime::PublishExt;
 
 macro_rules! arrives_after {
     ($tb:ident, $name:literal, $delay:ident, $calls:expr) => {
@@ -945,9 +946,7 @@ pub(crate) async fn publish(
 ) -> Result<(), Box<dyn Error>> {
     let publisher = broker.publisher();
     for _ in 0..count {
-        publisher
-            .publish(OutgoingMessage::new(key, b"x"), None)
-            .await?;
+        publisher.message(&Raw::new(b"x")).to(key).publish().await?;
     }
     Ok(())
 }

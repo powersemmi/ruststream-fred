@@ -22,9 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{Stream, StreamExt};
 use ruststream::testing::InProcess;
-use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
-};
+use ruststream::{Broker, ConnectedBroker, IncomingMessage, Settle, Subscriber};
 use ruststream_fred::{
     ConnectedRedisBroker, RedisBroker, RedisError, RedisPubSub, RedisPubSubPublish, RedisStream,
 };
@@ -33,6 +31,9 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::live;
+
+use crate::raw::Raw;
+use ruststream::runtime::PublishExt;
 
 /// The address the service's broker is built with; the in-process mode dials nothing.
 const URL: &str = "redis://localhost:6379";
@@ -115,7 +116,9 @@ async fn publish_entries(broker: &ConnectedRedisBroker, key: &str, count: usize)
     let publisher = broker.publisher();
     for _ in 0..count {
         publisher
-            .publish(OutgoingMessage::new(key, b"entry".as_slice()), None)
+            .message(&Raw::new(b"entry".as_slice()))
+            .to(key)
+            .publish()
             .await
             .expect("publish");
     }
@@ -228,7 +231,9 @@ async fn a_pubsub_subscription_opened_on_another_runtime_keeps_its_connection() 
 
     broker
         .pubsub_publisher(RedisPubSubPublish::new())
-        .publish(OutgoingMessage::new(&channel, b"after".as_slice()), None)
+        .message(&Raw::new(b"after".as_slice()))
+        .to(&channel)
+        .publish()
         .await
         .expect("publish");
     let message = {

@@ -15,9 +15,7 @@ use fred::interfaces::{ClientLike, StreamsInterface};
 use fred::types::{ClusterHash, CustomCommand, Value};
 use futures::{StreamExt, poll};
 use ruststream::testing::TestApp;
-use ruststream::{
-    ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
-};
+use ruststream::{ConnectedBroker, IncomingMessage, Settle, Subscriber};
 use ruststream_fred::stream::prelude::*;
 use ruststream_fred::{ConnectedRedisBroker, RedisSubscriber};
 use tokio::time::{sleep, timeout};
@@ -27,6 +25,9 @@ use crate::hold_renewal::{Way, fresh, until};
 use crate::live;
 use crate::live::log::Log;
 use crate::live::proxy::Proxy;
+
+use crate::raw::Raw;
+use ruststream::runtime::PublishExt;
 
 /// Large enough that a fifth of a second of noise decides nothing.
 const IDLE: Duration = Duration::from_secs(3);
@@ -398,9 +399,7 @@ async fn live_a_flush_with_questions_held_up_is_repeated_on_another_connection()
     let _: () = pool.xgroup_create(key, "workers", "0", true).await?;
     let publisher = direct.publisher();
     for _ in 0..FLUSHED {
-        publisher
-            .publish(OutgoingMessage::new(key, b"1"), None)
-            .await?;
+        publisher.message(&Raw::new(b"1")).to(key).publish().await?;
     }
     let proxy = Proxy::start(&url).await;
     proxy.stall_one_after("XPENDING", FLUSHED / 2);

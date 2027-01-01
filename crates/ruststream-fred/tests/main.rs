@@ -2,6 +2,7 @@
 
 mod lent;
 mod live;
+mod raw;
 
 mod adopted_pool;
 mod adopted_redirects;

@@ -16,9 +16,10 @@ use fred::types::{ClusterHash, CustomCommand};
 use futures::{Stream, StreamExt};
 use ruststream::conformance::harness::InProcessBroker;
 use ruststream::conformance::{capabilities, harness};
+use ruststream::runtime::PublishExt;
 use ruststream::testing::InProcess;
 use ruststream::{
-    Broker, BuildContext, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle,
+    Broker, BuildContext, ConnectedBroker, IncomingMessage, Outgoing, Serialized, Settle,
     Subscriber, SubscriptionSource, nonzero,
 };
 use tokio::runtime::Builder;
@@ -33,6 +34,15 @@ use crate::{
     ConnectedRedisBroker, RedisBroker, RedisError, RedisList, RedisListPublish, RedisPubSub,
     RedisPubSubPattern, RedisPubSubPublish, RedisStream,
 };
+
+#[derive(Outgoing, Serialized)]
+struct Raw(Vec<u8>);
+
+impl Raw {
+    fn new(bytes: impl AsRef<[u8]>) -> Self {
+        Self(bytes.as_ref().to_vec())
+    }
+}
 
 /// The address the service's broker is built with; the in-process mode dials nothing.
 const URL: &str = "redis://localhost:6379";
@@ -314,7 +324,9 @@ async fn publish_entries(broker: &ConnectedRedisBroker, key: &str, count: usize)
     let publisher = broker.publisher();
     for _ in 0..count {
         publisher
-            .publish(OutgoingMessage::new(key, b"entry".as_slice()), None)
+            .message(&Raw::new(b"entry".as_slice()))
+            .to(key)
+            .publish()
             .await
             .expect("publish");
     }
@@ -424,7 +436,9 @@ async fn a_failed_flush_is_reported_once_on_the_delivery_stream() {
         .expect("subscribe");
     watcher
         .publisher()
-        .publish(OutgoingMessage::new(stream.as_str(), b"{}"), None)
+        .message(&Raw::new(b"{}"))
+        .to(stream.as_str())
+        .publish()
         .await
         .expect("publish");
 
@@ -445,7 +459,9 @@ async fn a_failed_flush_is_reported_once_on_the_delivery_stream() {
 
     watcher
         .publisher()
-        .publish(OutgoingMessage::new(stream.as_str(), b"{}"), None)
+        .message(&Raw::new(b"{}"))
+        .to(stream.as_str())
+        .publish()
         .await
         .expect("publish");
     let reported = timeout(WAIT, deliveries.next())
@@ -494,7 +510,9 @@ async fn an_atomic_segment_redis_refuses_runs_nothing() {
         .expect("subscribe");
     watcher
         .publisher()
-        .publish(OutgoingMessage::new(stream.as_str(), b"{}"), None)
+        .message(&Raw::new(b"{}"))
+        .to(stream.as_str())
+        .publish()
         .await
         .expect("publish");
 
@@ -557,7 +575,9 @@ where
         let mut subscription = source.subscribe(&broker).await.expect("subscribe");
         let mut deliveries = Box::pin(subscription.stream());
         stream_publisher(&broker)
-            .publish(OutgoingMessage::new(input.as_str(), b"{}"), None)
+            .message(&Raw::new(b"{}"))
+            .to(input.as_str())
+            .publish()
             .await
             .expect("publish");
         let delivery = next(&mut deliveries).await;
@@ -568,7 +588,9 @@ where
         let publisher = list_publisher(&broker);
         pipeline
             .bind(&&publisher)
-            .publish(OutgoingMessage::new(output.as_str(), b"{}"), None)
+            .message(&Raw::new(b"{}"))
+            .to(output.as_str())
+            .publish()
             .await
             .expect("queued");
         delivery.ack().await.expect("the acknowledgement is taken");

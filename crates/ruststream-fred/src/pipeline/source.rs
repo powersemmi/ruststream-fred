@@ -68,6 +68,8 @@ impl<Env: Envelope> Subscriber for PipelinedSubscriber<RedisSubscriber<Env>, Str
     type Message = RoundMessage<StreamForm<Env>>;
     type Error = RedisError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     /// Yields one delivery per entry, each with a slot in the window.
     ///
     /// # Cancel safety
@@ -118,6 +120,8 @@ impl<Env: Envelope> Subscriber for PipelinedSubscriber<ChannelReader<Env>, PubSu
     type Message = RoundMessage<PubSubForm<Env>>;
     type Error = RedisError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     /// Yields one delivery per message, each with a slot in the window.
     ///
     /// # Cancel safety
@@ -131,6 +135,8 @@ impl<Env: Envelope> Subscriber for PipelinedSubscriber<ChannelReader<Env>, PubSu
 impl<Env: Envelope> Subscriber for PipelinedSubscriber<ListReader<Env>, ListForm<Env>> {
     type Message = RoundMessage<ListForm<Env>>;
     type Error = RedisError;
+
+    const DELIVERS_BATCHES: bool = true;
 
     /// Yields one delivery per entry, each with a slot in the window, claiming the read's `COUNT`
     /// at a time.

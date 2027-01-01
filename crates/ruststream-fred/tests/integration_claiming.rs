@@ -19,15 +19,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fred::interfaces::StreamsInterface;
 use futures::StreamExt;
-use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
-};
+use ruststream::{Broker, ConnectedBroker, IncomingMessage, Settle, Subscriber};
 use ruststream_fred::{
     ConnectedRedisBroker, DELIVERY_COUNT_HEADER, IDLE_MS_HEADER, RedisBroker, RedisError,
     RedisStream,
 };
 
 use crate::live;
+
+use crate::raw::Raw;
+use ruststream::runtime::PublishExt;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -83,7 +84,9 @@ where
 async fn publish(broker: &ConnectedRedisBroker, key: &str, body: &[u8]) {
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key, body), None)
+        .message(&Raw::new(body))
+        .to(key)
+        .publish()
         .await
         .expect("publish");
 }

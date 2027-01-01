@@ -564,6 +564,8 @@ impl<Env: Envelope> Subscriber for RedisListSubscriber<Env> {
     type Message = RedisListMessage<Env>;
     type Error = RedisError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     /// Yields one message per popped entry.
     ///
     /// # Cancel safety

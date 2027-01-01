@@ -18,8 +18,7 @@ use ruststream::runtime::{App, AppInfo, RustStream, Workers};
 #[cfg(feature = "testing")]
 use ruststream::testing::TestApp;
 use ruststream::{
-    BatchSubscriber, Broker, IncomingMessage, OutgoingMessage, Publisher, Seekable, Seeker, Settle,
-    Subscriber, nonzero,
+    BatchSubscriber, Broker, IncomingMessage, Seekable, Seeker, Settle, Subscriber, nonzero,
 };
 use ruststream_fred::context::{PipelineContext, StreamContext, keys};
 use ruststream_fred::stream::prelude::*;
@@ -35,6 +34,9 @@ use crate::live;
 use crate::live::acl::with_user;
 use crate::live::log::Log;
 use crate::live::proxy::Proxy;
+
+use crate::raw::Raw;
+use ruststream::runtime::PublishExt;
 
 /// Longer than any test waits, so a read blocked on the server is still the same read when the
 /// seek and the publish have happened.
@@ -102,7 +104,9 @@ async fn command(watcher: &ConnectedRedisBroker, name: &'static str, args: Vec<S
 async fn publish(watcher: &ConnectedRedisBroker, key: &str, payload: &str) {
     watcher
         .publisher()
-        .publish(OutgoingMessage::new(key, payload.as_bytes()), None)
+        .message(&Raw::new(payload.as_bytes()))
+        .to(key)
+        .publish()
         .await
         .expect("publish");
 }

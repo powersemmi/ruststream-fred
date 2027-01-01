@@ -26,7 +26,7 @@ use fred::types::{SetOptions, Value};
 use futures::{Stream, StreamExt};
 use ruststream::runtime::App;
 use ruststream::testing::TestApp;
-use ruststream::{Broker, ConnectedBroker, OutgoingMessage, Publisher, Settle, Subscriber};
+use ruststream::{Broker, ConnectedBroker, Settle, Subscriber};
 use ruststream_fred::pipeline::RedisPipelineSteps;
 use ruststream_fred::stream::prelude::*;
 use ruststream_fred::{
@@ -40,6 +40,9 @@ use crate::live;
 use crate::live::acl::with_user;
 use crate::live::log::Log;
 use crate::live::proxy::Proxy;
+
+use crate::raw::Raw;
+use ruststream::runtime::PublishExt;
 
 type Outcome = Result<(), Box<dyn Error>>;
 
@@ -84,7 +87,9 @@ async fn through(url: &str) -> Result<ConnectedRedisBroker, Box<dyn Error>> {
 async fn send(broker: &ConnectedRedisBroker, key: &str, body: &[u8]) -> Outcome {
     broker
         .publisher()
-        .publish(OutgoingMessage::new(key, body), None)
+        .message(&Raw::new(body))
+        .to(key)
+        .publish()
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -93,7 +98,9 @@ async fn send(broker: &ConnectedRedisBroker, key: &str, body: &[u8]) -> Outcome 
 async fn push(broker: &ConnectedRedisBroker, key: &str, body: &[u8]) -> Outcome {
     broker
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new(key, body), None)
+        .message(&Raw::new(body))
+        .to(key)
+        .publish()
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -739,7 +746,9 @@ async fn a_service_keeps_the_entries_it_was_claiming(stop: bool) -> Outcome {
             // says the stop reached a claim that was still unanswered.
             until(async || {
                 publisher
-                    .publish(OutgoingMessage::new(&probe, b""), None)
+                    .message(&Raw::new(b""))
+                    .to(&probe)
+                    .publish()
                     .await
                     .is_err()
             })

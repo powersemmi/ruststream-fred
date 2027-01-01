@@ -18,14 +18,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use ruststream::runtime::RETRY_COUNT_HEADER;
-use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Subscriber,
-};
+use ruststream::{Broker, ConnectedBroker, IncomingMessage, Subscriber};
 use ruststream_fred::prelude::*;
 use ruststream_fred::{ConnectedRedisBroker, RedisListPublish, RedisPubSubPublish};
 use serde::{Deserialize, Serialize};
 
 use crate::live;
+
+use crate::raw::Raw;
+use ruststream::runtime::PublishExt;
 
 /// How long a copy waits before it is published back.
 const DELAY: Duration = Duration::from_millis(200);
@@ -148,7 +149,9 @@ async fn a_stream_copy_and_its_dead_letter_leave_through_xadd() {
 
     watcher
         .publisher()
-        .publish(OutgoingMessage::new(key("stream").as_str(), BODY), None)
+        .message(&Raw::new(BODY))
+        .to(key("stream").as_str())
+        .publish()
         .await
         .expect("publish");
     assert_dead_lettered(&mut dead_letters).await;
@@ -180,7 +183,9 @@ async fn a_reliable_list_copy_and_its_dead_letter_leave_through_lpush() {
 
     watcher
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new(key("reliable").as_str(), BODY), None)
+        .message(&Raw::new(BODY))
+        .to(key("reliable").as_str())
+        .publish()
         .await
         .expect("publish");
     assert_dead_lettered(&mut dead_letters).await;
@@ -212,7 +217,9 @@ async fn a_plain_list_copy_and_its_dead_letter_leave_through_lpush() {
 
     watcher
         .list_publisher(RedisListPublish::new())
-        .publish(OutgoingMessage::new(key("plain").as_str(), BODY), None)
+        .message(&Raw::new(BODY))
+        .to(key("plain").as_str())
+        .publish()
         .await
         .expect("publish");
     assert_dead_lettered(&mut dead_letters).await;
@@ -244,7 +251,9 @@ async fn a_channel_copy_and_its_dead_letter_leave_through_publish() {
 
     watcher
         .pubsub_publisher(RedisPubSubPublish::new())
-        .publish(OutgoingMessage::new(key("channel").as_str(), BODY), None)
+        .message(&Raw::new(BODY))
+        .to(key("channel").as_str())
+        .publish()
         .await
         .expect("publish");
     assert_dead_lettered(&mut dead_letters).await;
@@ -309,10 +318,9 @@ async fn a_windowed_stream_copy_and_its_dead_letter_leave_through_xadd() {
 
     watcher
         .publisher()
-        .publish(
-            OutgoingMessage::new(key("windowed-stream").as_str(), BODY),
-            None,
-        )
+        .message(&Raw::new(BODY))
+        .to(key("windowed-stream").as_str())
+        .publish()
         .await
         .expect("publish");
     assert_dead_lettered(&mut dead_letters).await;
@@ -344,10 +352,9 @@ async fn an_atomic_list_copy_and_its_dead_letter_leave_through_lpush() {
 
     watcher
         .list_publisher(RedisListPublish::new())
-        .publish(
-            OutgoingMessage::new(key("atomic-list").as_str(), BODY),
-            None,
-        )
+        .message(&Raw::new(BODY))
+        .to(key("atomic-list").as_str())
+        .publish()
         .await
         .expect("publish");
     assert_dead_lettered(&mut dead_letters).await;
@@ -379,10 +386,9 @@ async fn a_windowed_channel_copy_and_its_dead_letter_leave_through_publish() {
 
     watcher
         .pubsub_publisher(RedisPubSubPublish::new())
-        .publish(
-            OutgoingMessage::new(key("windowed-channel").as_str(), BODY),
-            None,
-        )
+        .message(&Raw::new(BODY))
+        .to(key("windowed-channel").as_str())
+        .publish()
         .await
         .expect("publish");
     assert_dead_lettered(&mut dead_letters).await;
@@ -409,10 +415,9 @@ async fn pattern_moves_at_the_cap(url: String, base: &'static str, app: RustStre
 
     watcher
         .pubsub_publisher(RedisPubSubPublish::new())
-        .publish(
-            OutgoingMessage::new(format!("{}.orders", key(base)).as_str(), BODY),
-            None,
-        )
+        .message(&Raw::new(BODY))
+        .to(format!("{}.orders", key(base)).as_str())
+        .publish()
         .await
         .expect("publish");
     assert_dead_lettered(&mut dead_letters).await;
