@@ -1621,12 +1621,13 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let route = Route::List {
             framing: Framing::of::<Env, Choice>(&envelope),
         };
-        self.core
-            .record_routes(def.key(), def.dead_letter(), &route)?
-            .keep();
+        let recorded = self
+            .core
+            .record_routes(def.key(), def.dead_letter(), &route)?;
         let block = def.block_or_default();
         let reader = self.read_connection().await?;
         let tap = self.list_tap(def.key(), recovery.as_ref());
+        recorded.keep();
         Ok(ListWire::new(
             connection,
             reader,

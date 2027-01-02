@@ -4,6 +4,7 @@
 #![cfg(feature = "testing")]
 
 use std::error::Error;
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -660,6 +661,25 @@ async fn connected() -> ConnectedRedisBroker {
         .connect_in_process()
         .await
         .expect("the in-process broker connects")
+}
+
+/// A subscription given up while its connection opens reads nothing, so it leaves its name free
+/// for a subscription of another form.
+#[tokio::test]
+async fn a_list_that_does_not_open_leaves_its_name_free() -> Result<(), Failure> {
+    let broker = connected().await;
+    {
+        let mut opening = pin!(broker.subscribe_list(RedisList::new("jobs")));
+        assert!(
+            futures::poll!(opening.as_mut()).is_pending(),
+            "the connection of the subscription is still opening"
+        );
+    }
+
+    broker
+        .subscribe(RedisStream::new("jobs").group("g"))
+        .await?;
+    Ok(())
 }
 
 #[tokio::test]
