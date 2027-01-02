@@ -1111,8 +1111,8 @@ enum Opened {
     List { key: String },
     /// A subscription to one channel.
     Channel { name: String, sharded: bool },
-    /// A subscription to every channel a glob matches.
-    Pattern { glob: String },
+    /// A subscription to every channel a glob matches, and the envelope it reads them through.
+    Pattern { glob: String, framing: Framing },
 }
 
 impl RedisCore {
@@ -1247,7 +1247,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
             require_claim_support(self.core.server_version(pool).as_ref(), def.key())?;
         }
         let route = Route::Stream {
-            framing: Framing::of::<Env, _>(&envelope),
+            framing: Framing::of::<Env, Choice>(&envelope),
         };
         let recorded = self
             .core
@@ -1417,7 +1417,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let envelope = def.envelope_choice().clone().resolve(&self.envelope);
         let route = Route::Channel {
             mode: def.delivery_mode(),
-            framing: Framing::of::<Env, _>(&envelope),
+            framing: Framing::of::<Env, Choice>(&envelope),
         };
         let recorded = self
             .core
@@ -1520,9 +1520,10 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
                         },
                     )
                 }
-                PubSubTarget::Pattern(glob) => (
+                PubSubTarget::Pattern { glob, framing } => (
                     Opened::Pattern {
                         glob: glob.to_owned(),
+                        framing,
                     },
                     Subscription::Pattern(bytes::Bytes::copy_from_slice(glob.as_bytes())),
                 ),
@@ -1573,8 +1574,14 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
             .await
             .map_err(RedisError::subscribe)?;
         confirm_subscribed(&client).await?;
-        let (rx, tap) =
-            self.pubsub_tap(rx, PubSubTarget::Pattern(def.pattern()), def.buffer_size());
+        let (rx, tap) = self.pubsub_tap(
+            rx,
+            PubSubTarget::Pattern {
+                glob: def.pattern(),
+                framing: Framing::of::<Env, Choice>(&envelope),
+            },
+            def.buffer_size(),
+        );
         let target = Resubscribe::Pattern(def.pattern().to_owned());
         let cluster = self.cluster_connection()?;
         let client = Resubscribing::new(client, events, target, cluster, self.runtime());
@@ -1619,14 +1626,15 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
             require_one_slot(def.key(), &processing)?;
         }
         let route = Route::List {
-            framing: Framing::of::<Env, _>(&envelope),
+            framing: Framing::of::<Env, Choice>(&envelope),
         };
-        self.core
-            .record_routes(def.key(), def.dead_letter(), &route)?
-            .keep();
+        let recorded = self
+            .core
+            .record_routes(def.key(), def.dead_letter(), &route)?;
         let block = def.block_or_default();
         let reader = self.read_connection().await?;
         let tap = self.list_tap(def.key(), recovery.as_ref());
+        recorded.keep();
         Ok(ListWire::new(
             connection,
             reader,
@@ -1829,10 +1837,9 @@ impl<Env: Envelope> ConnectedBroker for ConnectedRedisBroker<Env> {
     not(feature = "testing"),
     allow(dead_code, reason = "read by the in-process registration only")
 )]
-#[derive(Clone, Copy)]
 enum PubSubTarget<'a> {
     Channel { name: &'a str, sharded: bool },
-    Pattern(&'a str),
+    Pattern { glob: &'a str, framing: Framing },
 }
 
 /// The harness's view of the connection: the in-process server it injects into and reads the
@@ -1854,23 +1861,27 @@ impl<Env: Envelope> TestableBroker for ConnectedRedisBroker<Env> {
     /// Writes the message the way the default publisher writes its name: an `XADD`, or the
     /// `LPUSH` or `PUBLISH` of the subscription that reads it, in that subscription's framing. A
     /// name only pattern subscriptions read goes out with a raw `PUBLISH`, as the producers they
-    /// listen to publish it: an `XADD` would reach none of them.
+    /// listen to publish it, in the envelope of the one that opened first: an `XADD` would reach
+    /// none of them.
     fn inject(&self, message: OutgoingMessage<'_>) {
         let server = self.in_process("inject");
         let name = message.name();
         let (payload, headers) = (message.payload(), message.headers());
         let own = &self.envelope;
-        let written = match self.core.routes().route(name) {
-            Route::Stream { framing } if self.read_by_patterns_alone(name) => framing
+        let written = match (
+            self.core.routes().route(name),
+            self.read_by_patterns_alone(name),
+        ) {
+            (Route::Stream { .. }, Some(framing)) => framing
                 .seal(own, name, payload, headers)
                 .map(|value| server.inject_publish(name, value, false)),
-            Route::Stream { framing } => framing
+            (Route::Stream { framing }, None) => framing
                 .seal_entry(own, name, payload.to_vec(), headers)
                 .map(|fields| server.inject_stream(name, fields)),
-            Route::List { framing } => framing
+            (Route::List { framing }, _) => framing
                 .seal(own, name, payload, headers)
                 .map(|value| server.inject_list(name, value)),
-            Route::Channel { mode, framing } => framing
+            (Route::Channel { mode, framing }, _) => framing
                 .seal(own, name, payload, headers)
                 .map(|value| server.inject_publish(name, value, mode == PubSubMode::Sharded)),
         }
@@ -1881,15 +1892,19 @@ impl<Env: Envelope> TestableBroker for ConnectedRedisBroker<Env> {
     }
 
     /// Every write to `name`, decoded the way the subscription reading it decodes: an entry's
-    /// fields, or a list element or a channel message in its subscription's envelope. A requeue's
-    /// copy and a delayed entry the sweep adds back are writes too.
+    /// fields, or a list element or a channel message in its subscription's envelope, a pattern
+    /// subscription's where no other reads the name. A requeue's copy and a delayed entry the sweep
+    /// adds back are writes too.
     fn published(&self, name: &str) -> Vec<RawMessage> {
         let server = self.in_process("published");
-        let framing = match self.core.routes().route(name) {
-            Route::Stream { framing }
-            | Route::List { framing }
-            | Route::Channel { framing, .. } => framing,
+        let route = self.core.routes().route(name);
+        let framing = route.framing();
+        // No stream holds a bare value: one written to such a name went to a channel.
+        let by_pattern = match route {
+            Route::Stream { .. } => self.read_by_patterns_alone(name),
+            Route::List { .. } | Route::Channel { .. } => None,
         };
+        let value_framing = by_pattern.as_ref().unwrap_or(framing);
         server
             .published(name)
             .into_iter()
@@ -1904,7 +1919,7 @@ impl<Env: Envelope> TestableBroker for ConnectedRedisBroker<Env> {
                             })
                             .collect(),
                     ),
-                    Write::Body(body) => framing.open(&self.envelope, body),
+                    Write::Body(body) => value_framing.open(&self.envelope, body),
                 };
                 RawMessage::new(name.to_owned(), payload).with_headers(headers)
             })
@@ -1966,7 +1981,7 @@ impl<Env: Envelope> TestableBroker for ConnectedRedisBroker<Env> {
         };
         if patterns {
             for sub in &opened {
-                if let Opened::Pattern { glob } = sub
+                if let Opened::Pattern { glob, .. } = sub
                     && in_process::glob_matches(glob.as_bytes(), destination.as_bytes())
                 {
                     owe(glob, 1);
@@ -1979,9 +1994,9 @@ impl<Env: Envelope> TestableBroker for ConnectedRedisBroker<Env> {
 
 #[cfg(feature = "testing")]
 impl<Env: Envelope> ConnectedRedisBroker<Env> {
-    /// Whether `name` is read by a pattern subscription and by no stream group: what the harness
-    /// then publishes to the channel instead of adding to a stream.
-    fn read_by_patterns_alone(&self, name: &str) -> bool {
+    /// The envelope of the first pattern subscription that reads `name`, where no stream group
+    /// does: the harness then publishes to the channel instead of adding to a stream.
+    fn read_by_patterns_alone(&self, name: &str) -> Option<Framing> {
         let opened = self
             .core
             .opened
@@ -1990,11 +2005,17 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let grouped = opened
             .iter()
             .any(|sub| matches!(sub, Opened::Stream { key, .. } if key == name));
-        !grouped
-            && opened.iter().any(|sub| {
-                matches!(sub, Opened::Pattern { glob }
-                    if in_process::glob_matches(glob.as_bytes(), name.as_bytes()))
-            })
+        if grouped {
+            return None;
+        }
+        opened.iter().find_map(|sub| match sub {
+            Opened::Pattern { glob, framing }
+                if in_process::glob_matches(glob.as_bytes(), name.as_bytes()) =>
+            {
+                Some(framing.clone())
+            }
+            _ => None,
+        })
     }
 
     /// The in-process server, which is all the harness injects into and reads.

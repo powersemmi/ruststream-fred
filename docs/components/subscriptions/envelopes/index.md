@@ -43,7 +43,7 @@ A value that is not one of the envelope's own arrives as the payload with no hea
 A stream entry without the envelope's field arrives as one JSON object of its fields.
 A payload that only looks like an envelope is written so that it reads back unchanged.
 A subscription and the publishers that write its name use one envelope.
-The broker's default publisher, which writes a retry copy and a reply that name no policy, writes the broker's envelope and the built-in ones.
+The broker's default publisher, which writes a retry copy and a reply that name no policy, writes each name in the envelope its subscription reads, [one of your own](./own-envelope.md) included.
 Two subscriptions that read one name through different envelopes stop the service at startup.
 
 ## Example

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt::{Debug, Formatter};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::envelope::Framing;
 use crate::error::RedisError;
@@ -34,10 +34,10 @@ impl Route {
     };
 
     /// The envelope the name is written in.
-    pub(crate) const fn framing(&self) -> Framing {
+    pub(crate) const fn framing(&self) -> &Framing {
         match self {
             Self::Stream { framing } | Self::List { framing } | Self::Channel { framing, .. } => {
-                *framing
+                framing
             }
         }
     }
@@ -56,7 +56,7 @@ impl Route {
     fn writes_like(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Stream { framing: a }, Self::Stream { framing: b })
-            | (Self::List { framing: a }, Self::List { framing: b }) => a == b,
+            | (Self::List { framing: a }, Self::List { framing: b }) => a.writes_like(b),
             (
                 Self::Channel {
                     mode: mode_a,
@@ -66,7 +66,7 @@ impl Route {
                     mode: mode_b,
                     framing: b,
                 },
-            ) => mode_a == mode_b && a == b,
+            ) => mode_a == mode_b && a.writes_like(b),
             _ => false,
         }
     }
@@ -108,25 +108,65 @@ impl Debug for Route {
 #[derive(Debug, Default)]
 pub(crate) struct Routes {
     table: RwLock<HashMap<String, Held>>,
-    /// Set once a list or a channel is recorded: before that every name is a stream.
+    /// Set once a name is recorded that is no stream in the broker's own envelope: before that
+    /// every name is one.
     foreign: AtomicBool,
+    /// What the next subscription to record its names is told apart by.
+    next: AtomicU64,
 }
 
-/// A recorded route and the subscriptions that wrote it, opened or still opening: a name goes
-/// only when the last of them failed to open.
-#[derive(Debug)]
+/// What is recorded for one name. The route of a subscription that reads the name writes it, ahead
+/// of one that only dead-letters to it: the two may hold different values of one envelope type,
+/// and only the reader's is read there.
+///
+/// Each list holds the routes in the order they were recorded, and its first one writes. It ends at
+/// the first subscription that opened: that one stays, so nothing after it is ever needed.
+#[derive(Debug, Default)]
 struct Held {
+    read: Vec<Holder>,
+    dead_letter: Vec<Holder>,
+}
+
+/// The route one subscription recorded, opened or still opening: it goes when that subscription
+/// fails to open.
+#[derive(Debug)]
+struct Holder {
+    subscription: u64,
     route: Route,
-    holders: usize,
+    opened: bool,
+}
+
+/// What a subscription does with a name it records.
+#[derive(Debug, Clone, Copy)]
+enum Role {
+    Reads,
+    DeadLetters,
+}
+
+impl Held {
+    fn route(&self) -> Option<&Route> {
+        self.read
+            .first()
+            .or_else(|| self.dead_letter.first())
+            .map(|holder| &holder.route)
+    }
+
+    const fn of(&mut self, role: Role) -> &mut Vec<Holder> {
+        match role {
+            Role::Reads => &mut self.read,
+            Role::DeadLetters => &mut self.dead_letter,
+        }
+    }
 }
 
 impl Routes {
     /// Records a subscription's own name and its dead-letter destination with `route`, when it
     /// opens: both or neither.
     ///
-    /// The first subscription to write a name keeps its route: two subscriptions that write one
-    /// name the same way share it. What this call recorded is let go of again unless the returned
-    /// [`Recorded`] is kept, so a subscription that fails to open leaves nothing behind.
+    /// Two subscriptions that write one name the same way share it. The first one to read it has
+    /// its route kept, and the first one to dead-letter to it where none reads it. What this call
+    /// recorded is let go of again unless the returned [`Recorded`] is kept, so a subscription
+    /// that fails to open leaves nothing behind.
     ///
     /// # Errors
     ///
@@ -140,9 +180,10 @@ impl Routes {
         route: &Route,
     ) -> Result<Recorded<'_>, RedisError> {
         let mut routes = self.table.write().expect("redis route table poisoned");
-        let names = std::iter::once(name).chain(dead_letter);
-        for written in names.clone() {
-            if let Some(Held { route: held, .. }) = routes.get(written)
+        let names = std::iter::once((name, Role::Reads))
+            .chain(dead_letter.map(|name| (name, Role::DeadLetters)));
+        for (written, _) in names.clone() {
+            if let Some(held) = routes.get(written).and_then(Held::route)
                 && !held.writes_like(route)
             {
                 return Err(RedisError::InvalidOptions(format!(
@@ -153,43 +194,61 @@ impl Routes {
                 )));
             }
         }
+        let subscription = self.next.fetch_add(1, Ordering::Relaxed);
         let mut recorded = Recorded {
             routes: self,
+            subscription,
             added: Vec::new(),
         };
-        for written in names {
-            match routes.entry(written.to_owned()) {
-                Entry::Vacant(vacant) => {
-                    if route.foreign() {
-                        self.foreign.store(true, Ordering::Release);
-                    }
-                    vacant.insert(Held {
-                        route: route.clone(),
-                        holders: 1,
-                    });
+        for (written, role) in names {
+            let holders = routes.entry(written.to_owned()).or_default().of(role);
+            if holders.iter().all(|holder| !holder.opened) {
+                if route.foreign() {
+                    self.foreign.store(true, Ordering::Release);
                 }
-                Entry::Occupied(mut occupied) => occupied.get_mut().holders += 1,
+                holders.push(Holder {
+                    subscription,
+                    route: route.clone(),
+                    opened: false,
+                });
             }
-            recorded.added.push(written.to_owned());
+            recorded.added.push((written.to_owned(), role));
         }
         drop(routes);
         Ok(recorded)
     }
 
-    /// Lets go of the names a subscription that did not open wrote: a name another subscription
-    /// shares, opened or still opening, stays.
-    fn forget(&self, names: &[String]) {
+    /// Settles the names `subscription` recorded: one that opened keeps its routes, and one that
+    /// did not lets go of them. What another subscription recorded for a name stays.
+    fn settle(&self, subscription: u64, names: &[(String, Role)], opened: bool) {
+        // A route may hold the last value of a service's envelope, whose drop runs after the
+        // lock is released: no code of a service runs under it.
+        let mut removed = Vec::new();
         // A poisoned table is left as it is: a destructor does not panic.
         if let Ok(mut routes) = self.table.write() {
-            for name in names {
-                if let Entry::Occupied(mut held) = routes.entry(name.clone()) {
-                    held.get_mut().holders -= 1;
-                    if held.get().holders == 0 {
-                        held.remove();
-                    }
+            for (name, role) in names {
+                let Entry::Occupied(mut entry) = routes.entry(name.clone()) else {
+                    continue;
+                };
+                let holders = entry.get_mut().of(*role);
+                let Some(at) = holders
+                    .iter()
+                    .position(|holder| holder.subscription == subscription)
+                else {
+                    continue;
+                };
+                if opened {
+                    holders[at].opened = true;
+                    removed.extend(holders.drain(at + 1..));
+                } else {
+                    removed.push(holders.remove(at));
+                }
+                if entry.get().route().is_none() {
+                    entry.remove();
                 }
             }
         }
+        drop(removed);
     }
 
     /// How `name` is written: the recorded family, or `XADD` for a name nothing here reads.
@@ -203,7 +262,9 @@ impl Routes {
             .read()
             .expect("redis route table poisoned")
             .get(name)
-            .map_or(Route::STREAM, |held| held.route.clone())
+            .and_then(Held::route)
+            .cloned()
+            .unwrap_or(Route::STREAM)
     }
 }
 
@@ -212,27 +273,64 @@ impl Routes {
 #[must_use = "the routes are forgotten again unless kept"]
 pub(crate) struct Recorded<'a> {
     routes: &'a Routes,
-    added: Vec<String>,
+    subscription: u64,
+    added: Vec<(String, Role)>,
 }
 
 impl Recorded<'_> {
     /// The subscription opened: its routes stay.
     pub(crate) fn keep(mut self) {
-        self.added.clear();
+        let added = std::mem::take(&mut self.added);
+        self.routes.settle(self.subscription, &added, true);
     }
 }
 
 impl Drop for Recorded<'_> {
     fn drop(&mut self) {
         if !self.added.is_empty() {
-            self.routes.forget(&self.added);
+            self.routes.settle(self.subscription, &self.added, false);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use ruststream::HeaderMap;
+
     use super::*;
+    use crate::envelope::{Envelope, Location, RustStream, SealError};
+
+    /// A service's envelope that notes, when dropped, whether the route table was free.
+    #[derive(Debug, Clone)]
+    struct Watching {
+        routes: Arc<Routes>,
+        dropped_free: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Drop for Watching {
+        fn drop(&mut self) {
+            let free = self.routes.table.try_write().is_ok();
+            self.dropped_free.lock().expect("not poisoned").push(free);
+        }
+    }
+
+    impl Envelope for Watching {
+        const CONTENT_TYPE: &'static str = "text/plain";
+
+        fn locate(&self, _value: &[u8]) -> Location {
+            Location::Bare
+        }
+
+        fn headers(&self, _value: &[u8]) -> Option<HeaderMap> {
+            None
+        }
+
+        fn seal(&self, _: &[u8], _: &HeaderMap, _: &mut Vec<u8>) -> Result<(), SealError> {
+            Ok(())
+        }
+    }
 
     const LIST: Route = Route::List {
         framing: Framing::RustStream,
@@ -347,5 +445,110 @@ mod tests {
             .record_subscription("jobs", None, &Route::STREAM)
             .expect("the name is free again")
             .keep();
+    }
+
+    /// A reader that fails to open gives the name back to the subscription that dead-letters to it.
+    #[test]
+    fn a_reader_writes_a_dead_letter_name_while_it_is_recorded() {
+        let routes = Routes::default();
+        routes
+            .record_subscription("jobs", Some("jobs.dead"), &Route::STREAM)
+            .expect("record")
+            .keep();
+        let journal = Arc::new(Mutex::new(Vec::new()));
+        let reader = Route::Stream {
+            framing: Framing::of::<Watching, Watching>(&Watching {
+                routes: Arc::new(Routes::default()),
+                dropped_free: journal,
+            }),
+        };
+        let opening = routes
+            .record_subscription("jobs.dead", None, &reader)
+            .expect("one envelope type");
+        assert!(matches!(
+            routes.route("jobs.dead").framing(),
+            Framing::Service(_)
+        ));
+        drop(opening);
+        assert!(matches!(routes.route("jobs.dead").framing(), Framing::Own));
+    }
+
+    /// Two values of one envelope type share a name. When the one recorded first fails to open,
+    /// nobody reads its value, so the name is written with the value of the one that opened.
+    #[test]
+    fn a_failed_open_leaves_the_name_to_the_value_that_opened() {
+        let routes = Routes::default();
+        let valued = || {
+            let envelope = Watching {
+                routes: Arc::default(),
+                dropped_free: Arc::default(),
+            };
+            Route::List {
+                framing: Framing::of::<RustStream, Watching>(&envelope),
+            }
+        };
+        let (failing, opening) = (valued(), valued());
+        let failed = routes
+            .record_subscription("jobs", Some("jobs.dead"), &failing)
+            .expect("record");
+        routes
+            .record_subscription("jobs", Some("jobs.dead"), &opening)
+            .expect("one envelope type")
+            .keep();
+        drop(failed);
+
+        for name in ["jobs", "jobs.dead"] {
+            let route = routes.route(name);
+            let (Framing::Service(written), Framing::Service(opened)) =
+                (route.framing(), opening.framing())
+            else {
+                panic!("`{name}` is written as a {route:?}");
+            };
+            assert!(Arc::ptr_eq(written, opened), "`{name}`");
+        }
+    }
+
+    /// A service may open and drop subscriptions on one name for as long as it runs.
+    #[test]
+    fn subscriptions_opened_again_and_again_hold_one_route() {
+        let routes = Routes::default();
+        let overtaken = routes
+            .record_subscription("jobs", None, &LIST)
+            .expect("record");
+        for _ in 0..3 {
+            routes
+                .record_subscription("jobs", None, &LIST)
+                .expect("the same list")
+                .keep();
+        }
+        overtaken.keep();
+        let held = routes.table.read().expect("not poisoned")["jobs"]
+            .read
+            .len();
+        assert_eq!(held, 1);
+    }
+
+    /// A subscription that fails to open lets go of the last value of its envelope, and the
+    /// value's drop is the service's code: it runs with the table unlocked.
+    #[test]
+    fn an_envelope_is_dropped_outside_the_lock() {
+        let routes = Arc::new(Routes::default());
+        let dropped_free = Arc::new(Mutex::new(Vec::new()));
+        let envelope = Watching {
+            routes: Arc::clone(&routes),
+            dropped_free: Arc::clone(&dropped_free),
+        };
+        let route = Route::List {
+            framing: Framing::of::<RustStream, Watching>(&envelope),
+        };
+        let recorded = routes
+            .record_subscription("jobs", None, &route)
+            .expect("the name is free");
+        drop((envelope, route));
+        dropped_free.lock().expect("not poisoned").clear();
+
+        drop(recorded);
+
+        assert_eq!(*dropped_free.lock().expect("not poisoned"), [true]);
     }
 }
