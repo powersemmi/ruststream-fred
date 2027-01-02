@@ -163,15 +163,23 @@ impl<Env: Envelope> RedisMessage<Env> {
         std::mem::take(&mut self.flight)
     }
 
+    /// Whether a retry that nothing holds leaves the entry pending, to come back after `min_idle`
+    /// with Redis's count one higher: always on a claiming subscription, and on a reclaiming one
+    /// behind an envelope without headers, where a copy would start the count over.
+    pub(crate) fn stays_pending(&self) -> bool {
+        matches!(self.requeue, RequeueMode::LeavePending { .. })
+            || (!Env::CARRIES_HEADERS && self.delivered.is_some())
+    }
+
     /// A delayed retry where nothing holds the entry: the delay queue the subscription named, or
-    /// on a claiming subscription the pending entries list as it is.
+    /// the pending entries list as it is where the entry [stays there](Self::stays_pending).
     async fn retry_after_without_hold(
         &self,
         handle: AckHandle,
         delay: Duration,
     ) -> Result<(), AckError> {
         let Some(cfg) = self.delay.as_ref() else {
-            if let RequeueMode::LeavePending { .. } = self.requeue {
+            if self.stays_pending() {
                 drop(handle);
                 return Ok(());
             }
@@ -279,10 +287,7 @@ impl<Env: Envelope> Settle for RedisMessage<Env> {
         {
             return Ok(());
         }
-        // A claimed entry (Redis counts it) behind an envelope without headers: the copy would
-        // carry the count in a header, which cannot be written. Left pending, it comes back after
-        // `min_idle` with Redis's count one higher.
-        if requeue && !Env::CARRIES_HEADERS && self.delivered.is_some() {
+        if requeue && self.stays_pending() {
             drop(handle);
             return Ok(());
         }
@@ -300,12 +305,11 @@ impl<Env: Envelope> Settle for RedisMessage<Env> {
     /// [`RedisStream::delayed_retry`](crate::RedisStream::delayed_retry). Elsewhere the runtime
     /// publishes the copy, which the mount site can customise with `out_retry`.
     ///
-    /// A subscription whose user may not renew a held entry holds nothing: it answers as if it
-    /// claimed nothing on `reclaim`, and leaves the entry to `min_idle` on `claiming`.
+    /// A subscription whose user may not renew a held entry holds nothing: it leaves the entry to
+    /// `min_idle` on `claiming`, and on `reclaim` through an envelope without headers; on any
+    /// other `reclaim` it answers as if it claimed nothing.
     fn supports_nack_after(&self) -> bool {
-        self.delay.is_some()
-            || self.seeker.hold().is_some()
-            || matches!(self.requeue, RequeueMode::LeavePending { .. })
+        self.delay.is_some() || self.seeker.hold().is_some() || self.stays_pending()
     }
 
     /// Holds the message back for `delay` and redelivers it.
