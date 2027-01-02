@@ -34,10 +34,10 @@ impl Route {
     };
 
     /// The envelope the name is written in.
-    pub(crate) const fn framing(&self) -> Framing {
+    pub(crate) const fn framing(&self) -> &Framing {
         match self {
             Self::Stream { framing } | Self::List { framing } | Self::Channel { framing, .. } => {
-                *framing
+                framing
             }
         }
     }
@@ -56,7 +56,7 @@ impl Route {
     fn writes_like(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Stream { framing: a }, Self::Stream { framing: b })
-            | (Self::List { framing: a }, Self::List { framing: b }) => a == b,
+            | (Self::List { framing: a }, Self::List { framing: b }) => a.writes_like(b),
             (
                 Self::Channel {
                     mode: mode_a,
@@ -66,7 +66,7 @@ impl Route {
                     mode: mode_b,
                     framing: b,
                 },
-            ) => mode_a == mode_b && a == b,
+            ) => mode_a == mode_b && a.writes_like(b),
             _ => false,
         }
     }
@@ -179,17 +179,21 @@ impl Routes {
     /// Lets go of the names a subscription that did not open wrote: a name another subscription
     /// shares, opened or still opening, stays.
     fn forget(&self, names: &[String]) {
+        // A route may hold the last value of a service's envelope, whose drop runs after the
+        // lock is released: no code of a service runs under it.
+        let mut removed = Vec::new();
         // A poisoned table is left as it is: a destructor does not panic.
         if let Ok(mut routes) = self.table.write() {
             for name in names {
                 if let Entry::Occupied(mut held) = routes.entry(name.clone()) {
                     held.get_mut().holders -= 1;
                     if held.get().holders == 0 {
-                        held.remove();
+                        removed.push(held.remove());
                     }
                 }
             }
         }
+        drop(removed);
     }
 
     /// How `name` is written: the recorded family, or `XADD` for a name nothing here reads.
@@ -232,7 +236,42 @@ impl Drop for Recorded<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use ruststream::HeaderMap;
+
     use super::*;
+    use crate::envelope::{Envelope, Location, RustStream, SealError};
+
+    /// A service's envelope that notes, when dropped, whether the route table was free.
+    #[derive(Debug, Clone)]
+    struct Watching {
+        routes: Arc<Routes>,
+        dropped_free: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Drop for Watching {
+        fn drop(&mut self) {
+            let free = self.routes.table.try_write().is_ok();
+            self.dropped_free.lock().expect("not poisoned").push(free);
+        }
+    }
+
+    impl Envelope for Watching {
+        const CONTENT_TYPE: &'static str = "text/plain";
+
+        fn locate(&self, _value: &[u8]) -> Location {
+            Location::Bare
+        }
+
+        fn headers(&self, _value: &[u8]) -> Option<HeaderMap> {
+            None
+        }
+
+        fn seal(&self, _: &[u8], _: &HeaderMap, _: &mut Vec<u8>) -> Result<(), SealError> {
+            Ok(())
+        }
+    }
 
     const LIST: Route = Route::List {
         framing: Framing::RustStream,
@@ -347,5 +386,29 @@ mod tests {
             .record_subscription("jobs", None, &Route::STREAM)
             .expect("the name is free again")
             .keep();
+    }
+
+    /// A subscription that fails to open lets go of the last value of its envelope, and the
+    /// value's drop is the service's code: it runs with the table unlocked.
+    #[test]
+    fn an_envelope_is_dropped_outside_the_lock() {
+        let routes = Arc::new(Routes::default());
+        let dropped_free = Arc::new(Mutex::new(Vec::new()));
+        let envelope = Watching {
+            routes: Arc::clone(&routes),
+            dropped_free: Arc::clone(&dropped_free),
+        };
+        let route = Route::List {
+            framing: Framing::of::<RustStream, Watching>(&envelope),
+        };
+        let recorded = routes
+            .record_subscription("jobs", None, &route)
+            .expect("the name is free");
+        drop((envelope, route));
+        dropped_free.lock().expect("not poisoned").clear();
+
+        drop(recorded);
+
+        assert_eq!(*dropped_free.lock().expect("not poisoned"), [true]);
     }
 }

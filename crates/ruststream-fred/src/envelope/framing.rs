@@ -2,15 +2,15 @@
 //!
 //! The default publisher writes each name the way the subscription reading it reads, and which
 //! envelope that is depends on a subscription that opens at runtime, so the table holds a value
-//! that names the envelope instead of its type. Every value it can hold is written by a direct
-//! call: the broker's own envelope through the publisher's type parameter, and each built-in
-//! envelope by its variant. An envelope that is neither, a service's own type on a subscription
-//! of a broker with another envelope, is written only through a policy that names it.
+//! that names the envelope instead of its type. The broker's own envelope is written through the
+//! publisher's type parameter and each built-in one by its variant, by a direct call. An envelope
+//! of the service's own is held by the subscription's value of it, behind a pointer.
 
 use std::any::{Any, TypeId, type_name};
 #[cfg(feature = "testing")]
 use std::collections::HashMap;
-use std::fmt::{Debug, Formatter};
+use std::fmt::{self, Debug, Formatter};
+use std::sync::Arc;
 
 #[cfg(feature = "testing")]
 use bytes::Bytes;
@@ -26,11 +26,93 @@ use ruststream::codec::MsgpackCodec;
 use super::Framed;
 #[cfg(feature = "testing")]
 use super::{Body, EntryBody};
-use super::{Envelope, FastStream, NoOp, RustStream};
+use super::{Envelope, EnvelopeChoice, FastStream, Inherited, NoOp, RustStream, SealError};
 use crate::error::RedisError;
 
+/// [`Envelope`] without the parts a pointer cannot hold: its value writes a name whose envelope
+/// the broker's table does not name by type.
+pub(crate) trait Wire: Send + Sync {
+    /// [`Envelope::seal`].
+    fn seal(
+        &self,
+        payload: &[u8],
+        headers: &HeaderMap,
+        value: &mut Vec<u8>,
+    ) -> Result<(), SealError>;
+
+    /// [`Envelope::seal_entry`].
+    fn seal_entry(
+        &self,
+        payload: Vec<u8>,
+        headers: &HeaderMap,
+    ) -> Result<Vec<(String, Vec<u8>)>, SealError>;
+
+    /// [`Envelope::CARRIES_HEADERS`].
+    fn carries_headers(&self) -> bool;
+
+    /// A value read through this envelope, as payload and headers.
+    #[cfg(feature = "testing")]
+    fn open(&self, value: Bytes) -> (Bytes, HeaderMap);
+
+    /// An entry read through this envelope, as payload and headers.
+    #[cfg(feature = "testing")]
+    fn open_entry(&self, fields: HashMap<String, Vec<u8>>) -> (Bytes, HeaderMap);
+}
+
+impl<Env: Envelope> Wire for Env {
+    fn seal(
+        &self,
+        payload: &[u8],
+        headers: &HeaderMap,
+        value: &mut Vec<u8>,
+    ) -> Result<(), SealError> {
+        Envelope::seal(self, payload, headers, value)
+    }
+
+    fn seal_entry(
+        &self,
+        payload: Vec<u8>,
+        headers: &HeaderMap,
+    ) -> Result<Vec<(String, Vec<u8>)>, SealError> {
+        Envelope::seal_entry(self, payload, headers)
+    }
+
+    fn carries_headers(&self) -> bool {
+        Env::CARRIES_HEADERS
+    }
+
+    // The clone is the value a delivery body holds; an envelope is a small value.
+    #[cfg(feature = "testing")]
+    fn open(&self, value: Bytes) -> (Bytes, HeaderMap) {
+        let body = Body::open(self.clone(), value);
+        (
+            Bytes::copy_from_slice(body.payload()),
+            body.headers("").clone(),
+        )
+    }
+
+    #[cfg(feature = "testing")]
+    fn open_entry(&self, fields: HashMap<String, Vec<u8>>) -> (Bytes, HeaderMap) {
+        let body = EntryBody::open(self.clone(), fields, None);
+        (
+            Bytes::copy_from_slice(body.payload()),
+            body.headers("").clone(),
+        )
+    }
+}
+
+/// An envelope of the service's own, and what two of them are compared by: `Envelope` promises no
+/// equality of values.
+pub(crate) struct Service<Held: ?Sized = dyn Wire> {
+    of: TypeId,
+    name: &'static str,
+    /// Whether it has the broker's own type, which a subscription naming no envelope reads.
+    brokers_type: bool,
+    envelope: Held,
+}
+
 /// The envelope a subscription recorded for the names it reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) enum Framing {
     /// The broker's own envelope, whatever its type.
     Own,
@@ -43,25 +125,32 @@ pub(crate) enum Framing {
     FramedCbor,
     #[cfg(feature = "msgpack")]
     FramedMsgpack,
-    /// A service's own envelope on a subscription of a broker with another one: the default
-    /// publisher has no type to write it with.
-    Unrouted(Unrouted),
+    /// An envelope of the service's own, with the subscription's value of it.
+    Service(Arc<Service>),
 }
 
-/// The type of an envelope the default publisher does not write.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Unrouted(&'static str);
-
-impl Debug for Unrouted {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+impl Debug for Framing {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Own => "Own",
+            Self::RustStream => "RustStream",
+            Self::FastStream => "FastStream",
+            Self::NoOp => "NoOp",
+            #[cfg(feature = "json")]
+            Self::FramedJson => "FramedJson",
+            #[cfg(feature = "cbor")]
+            Self::FramedCbor => "FramedCbor",
+            #[cfg(feature = "msgpack")]
+            Self::FramedMsgpack => "FramedMsgpack",
+            Self::Service(service) => service.name,
+        })
     }
 }
 
-/// Runs `$call` on the envelope behind `$framing`, by type, the broker's own being `$own`; an
-/// unrouted envelope answers `$unrouted`.
+/// Runs `$call` on the envelope behind `$framing`, the broker's own being `$own`: by type, and
+/// through [`Wire`] for one of the service's own.
 macro_rules! dispatch {
-    ($framing:expr, $own:expr, $envelope:ident => $call:expr, $unrouted:ident => $refusal:expr) => {
+    ($framing:expr, $own:expr, $envelope:ident => $call:expr) => {
         match $framing {
             Framing::Own => {
                 let $envelope = $own;
@@ -94,141 +183,137 @@ macro_rules! dispatch {
                 let $envelope = &Framed::new(MsgpackCodec);
                 $call
             }
-            Framing::Unrouted($unrouted) => $refusal,
+            Framing::Service(service) => {
+                let $envelope = &service.envelope;
+                $call
+            }
         }
     };
 }
 
 impl Framing {
-    /// Whether the envelope behind this framing, the broker's own being `own`, carries headers.
-    /// An unrouted one answers `true`: the default publisher refuses to write it.
-    pub(crate) fn carries_headers<Own: Envelope>(self, own: &Own) -> bool {
-        const fn answer<Env: Envelope>(_: &Env) -> bool {
-            Env::CARRIES_HEADERS
-        }
-        dispatch!(self, own, envelope => answer(envelope), _unrouted => true)
-    }
-
-    /// How the table holds `envelope` on a broker whose own envelope is `Own`.
-    pub(crate) fn of<Own: Envelope, Env: Envelope>(envelope: &Env) -> Self {
-        if TypeId::of::<Env>() == TypeId::of::<Own>() {
+    /// How the table holds `envelope`, which a subscription naming `Choice` reads through on a
+    /// broker whose own envelope is `Own`.
+    ///
+    /// A subscription that names none reads the broker's value. A service's own envelope is held
+    /// by the subscription's value even when the broker has one of the same type: two values of
+    /// one type may write differently.
+    pub(crate) fn of<Own: Envelope, Choice: EnvelopeChoice<Own>>(
+        envelope: &Choice::Envelope,
+    ) -> Self {
+        if TypeId::of::<Choice>() == TypeId::of::<Inherited>() {
             return Self::Own;
         }
-        let any: &dyn Any = envelope;
-        if any.is::<RustStream>() {
-            return Self::RustStream;
+        let of = TypeId::of::<Choice::Envelope>();
+        let brokers_type = of == TypeId::of::<Own>();
+        match Self::built_in(envelope) {
+            Some(_) if brokers_type => Self::Own,
+            Some(framing) => framing,
+            None => Self::Service(Arc::new(Service {
+                of,
+                name: type_name::<Choice::Envelope>(),
+                brokers_type,
+                envelope: envelope.clone(),
+            })),
         }
-        if any.is::<FastStream>() {
-            return Self::FastStream;
+    }
+
+    /// The variant of an envelope this crate has.
+    fn built_in(envelope: &dyn Any) -> Option<Self> {
+        if envelope.is::<RustStream>() {
+            return Some(Self::RustStream);
         }
-        if any.is::<NoOp>() {
-            return Self::NoOp;
+        if envelope.is::<FastStream>() {
+            return Some(Self::FastStream);
+        }
+        if envelope.is::<NoOp>() {
+            return Some(Self::NoOp);
         }
         #[cfg(feature = "json")]
-        if any.is::<Framed<JsonCodec>>() {
-            return Self::FramedJson;
+        if envelope.is::<Framed<JsonCodec>>() {
+            return Some(Self::FramedJson);
         }
         #[cfg(feature = "cbor")]
-        if any.is::<Framed<CborCodec>>() {
-            return Self::FramedCbor;
+        if envelope.is::<Framed<CborCodec>>() {
+            return Some(Self::FramedCbor);
         }
         #[cfg(feature = "msgpack")]
-        if any.is::<Framed<MsgpackCodec>>() {
-            return Self::FramedMsgpack;
+        if envelope.is::<Framed<MsgpackCodec>>() {
+            return Some(Self::FramedMsgpack);
         }
-        Self::Unrouted(Unrouted(type_name::<Env>()))
+        None
+    }
+
+    /// Whether two subscriptions recording these can share a name.
+    ///
+    /// Envelopes of a service's own are compared by type, and the one recorded first goes on
+    /// writing: a service with two values of one type on a name starts.
+    pub(crate) fn writes_like(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Own, Self::Own)
+            | (Self::RustStream, Self::RustStream)
+            | (Self::FastStream, Self::FastStream)
+            | (Self::NoOp, Self::NoOp) => true,
+            #[cfg(feature = "json")]
+            (Self::FramedJson, Self::FramedJson) => true,
+            #[cfg(feature = "cbor")]
+            (Self::FramedCbor, Self::FramedCbor) => true,
+            #[cfg(feature = "msgpack")]
+            (Self::FramedMsgpack, Self::FramedMsgpack) => true,
+            (Self::Service(a), Self::Service(b)) => a.of == b.of,
+            (Self::Own, Self::Service(service)) | (Self::Service(service), Self::Own) => {
+                service.brokers_type
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the envelope behind this framing, the broker's own being `own`, carries headers.
+    pub(crate) fn carries_headers<Own: Envelope>(&self, own: &Own) -> bool {
+        dispatch!(self, own, envelope => Wire::carries_headers(envelope))
     }
 
     /// The value `payload` and `headers` make for `destination`.
     pub(crate) fn seal<Own: Envelope>(
-        self,
+        &self,
         own: &Own,
         destination: &str,
         payload: &[u8],
         headers: &HeaderMap,
     ) -> Result<Vec<u8>, RedisError> {
         let mut value = Vec::with_capacity(payload.len());
-        dispatch!(self, own, envelope => envelope.seal(payload, headers, &mut value)
-            .map_err(|err| RedisError::seal(destination, err)),
-            unrouted => Err(refusal(destination, unrouted)))?;
+        dispatch!(self, own, envelope => Wire::seal(envelope, payload, headers, &mut value))
+            .map_err(|err| RedisError::seal(destination, err))?;
         Ok(value)
     }
 
     /// The stream entry `payload` and `headers` make for `destination`.
     pub(crate) fn seal_entry<Own: Envelope>(
-        self,
+        &self,
         own: &Own,
         destination: &str,
         payload: Vec<u8>,
         headers: &HeaderMap,
     ) -> Result<Vec<(String, Vec<u8>)>, RedisError> {
-        dispatch!(self, own, envelope => envelope.seal_entry(payload, headers)
-            .map_err(|err| RedisError::seal(destination, err)),
-            unrouted => Err(refusal(destination, unrouted)))
+        dispatch!(self, own, envelope => Wire::seal_entry(envelope, payload, headers))
+            .map_err(|err| RedisError::seal(destination, err))
     }
 
-    /// A value read through this envelope, as payload and headers; an unrouted envelope reads
-    /// it whole.
+    /// A value read through this envelope, as payload and headers.
     #[cfg(feature = "testing")]
-    // The same call reaches the broker's envelope, which may not be `Copy`, and the built-in ones,
-    // which are; a clone of a unit struct is free.
-    #[allow(
-        clippy::clone_on_copy,
-        reason = "one call for every envelope the macro expands"
-    )]
-    pub(crate) fn open<Own: Envelope>(self, own: &Own, value: Bytes) -> (Bytes, HeaderMap) {
-        dispatch!(self, own, envelope => open(envelope.clone(), value),
-            _unrouted => (value, HeaderMap::new()))
+    pub(crate) fn open<Own: Envelope>(&self, own: &Own, value: Bytes) -> (Bytes, HeaderMap) {
+        dispatch!(self, own, envelope => Wire::open(envelope, value))
     }
 
     /// An entry read through this envelope, as payload and headers.
     #[cfg(feature = "testing")]
-    // The same call reaches the broker's envelope, which may not be `Copy`, and the built-in ones,
-    // which are; a clone of a unit struct is free.
-    #[allow(
-        clippy::clone_on_copy,
-        reason = "one call for every envelope the macro expands"
-    )]
     pub(crate) fn open_entry<Own: Envelope>(
-        self,
+        &self,
         own: &Own,
         fields: HashMap<String, Vec<u8>>,
     ) -> (Bytes, HeaderMap) {
-        dispatch!(self, own, envelope => open_entry(envelope.clone(), fields),
-            _unrouted => open_entry(NoOp, fields))
+        dispatch!(self, own, envelope => Wire::open_entry(envelope, fields))
     }
-}
-
-/// The refusal of a publish the default publisher cannot write.
-#[cold]
-fn refusal(destination: &str, unrouted: Unrouted) -> RedisError {
-    RedisError::Unrouted {
-        destination: destination.to_owned(),
-        envelope: unrouted.0,
-    }
-}
-
-/// A value read through `envelope`, as payload and headers.
-#[cfg(feature = "testing")]
-fn open<Env: Envelope>(envelope: Env, value: Bytes) -> (Bytes, HeaderMap) {
-    let body = Body::open(envelope, value);
-    (
-        Bytes::copy_from_slice(body.payload()),
-        body.headers("").clone(),
-    )
-}
-
-/// An entry read through `envelope`, as payload and headers.
-#[cfg(feature = "testing")]
-fn open_entry<Env: Envelope>(
-    envelope: Env,
-    fields: HashMap<String, Vec<u8>>,
-) -> (Bytes, HeaderMap) {
-    let body = EntryBody::open(envelope, fields, None);
-    (
-        Bytes::copy_from_slice(body.payload()),
-        body.headers("").clone(),
-    )
 }
 
 #[cfg(test)]
@@ -262,38 +347,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_brokers_own_envelope_and_the_built_ins_are_held_by_variant() {
-        assert_eq!(Framing::of::<FastStream, _>(&FastStream), Framing::Own);
-        assert_eq!(Framing::of::<Custom, _>(&Custom), Framing::Own);
-        assert_eq!(
-            Framing::of::<RustStream, _>(&FastStream),
-            Framing::FastStream
-        );
-        assert_eq!(Framing::of::<RustStream, _>(&NoOp), Framing::NoOp);
-        assert_eq!(
-            Framing::of::<FastStream, _>(&RustStream),
-            Framing::RustStream
-        );
-        #[cfg(feature = "json")]
-        assert_eq!(
-            Framing::of::<RustStream, _>(&Framed::new(JsonCodec)),
-            Framing::FramedJson
-        );
+    /// What the table holds when a subscription names `Env` on a broker whose own is `Own`.
+    fn named<Own: Envelope, Env: Envelope>(envelope: &Env) -> Framing {
+        Framing::of::<Own, Env>(envelope)
     }
 
-    /// A service's own envelope beside a broker with another is written only through a policy
-    /// that names it: the default publisher refuses the name, and the error names both.
     #[test]
-    fn a_services_own_envelope_beside_another_broker_envelope_is_refused_by_name() {
-        let framing = Framing::of::<RustStream, _>(&Custom);
+    fn the_brokers_own_envelope_and_the_built_ins_are_held_by_variant() {
+        use Framing as F;
 
-        let refused = framing.seal(&RustStream, "jobs", b"{}", &HeaderMap::new());
+        assert!(matches!(F::of::<Custom, Inherited>(&Custom), Framing::Own));
+        assert!(matches!(named::<FastStream, _>(&FastStream), F::Own));
+        assert!(matches!(named::<RustStream, _>(&FastStream), F::FastStream));
+        assert!(matches!(named::<RustStream, _>(&NoOp), F::NoOp));
+        assert!(matches!(named::<FastStream, _>(&RustStream), F::RustStream));
+        assert!(matches!(named::<Custom, _>(&Custom), F::Service(_)));
+        assert!(matches!(named::<RustStream, _>(&Custom), F::Service(_)));
+        #[cfg(feature = "json")]
+        assert!(matches!(
+            named::<RustStream, _>(&Framed::new(JsonCodec)),
+            F::FramedJson
+        ));
+    }
 
-        let text = refused
-            .expect_err("the default publisher cannot write it")
-            .to_string();
-        assert!(text.contains("`jobs`") && text.contains("Custom"), "{text}");
+    /// A service's envelope of the broker's type shares a name with an inherited one, in either
+    /// order, and with no other.
+    #[test]
+    fn a_service_envelope_writes_like_its_own_type() {
+        let brokers = named::<Custom, _>(&Custom);
+        let foreign = named::<RustStream, _>(&Custom);
+
+        assert!(brokers.writes_like(&Framing::Own));
+        assert!(Framing::Own.writes_like(&brokers));
+        assert!(brokers.writes_like(&foreign));
+        assert!(!foreign.writes_like(&Framing::Own));
+        assert!(!Framing::Own.writes_like(&foreign));
+        assert!(!foreign.writes_like(&Framing::NoOp));
     }
 
     #[test]

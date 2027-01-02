@@ -1247,7 +1247,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
             require_claim_support(self.core.server_version(pool).as_ref(), def.key())?;
         }
         let route = Route::Stream {
-            framing: Framing::of::<Env, _>(&envelope),
+            framing: Framing::of::<Env, Choice>(&envelope),
         };
         let recorded = self
             .core
@@ -1417,7 +1417,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
         let envelope = def.envelope_choice().clone().resolve(&self.envelope);
         let route = Route::Channel {
             mode: def.delivery_mode(),
-            framing: Framing::of::<Env, _>(&envelope),
+            framing: Framing::of::<Env, Choice>(&envelope),
         };
         let recorded = self
             .core
@@ -1619,7 +1619,7 @@ impl<Env: Envelope> ConnectedRedisBroker<Env> {
             require_one_slot(def.key(), &processing)?;
         }
         let route = Route::List {
-            framing: Framing::of::<Env, _>(&envelope),
+            framing: Framing::of::<Env, Choice>(&envelope),
         };
         self.core
             .record_routes(def.key(), def.dead_letter(), &route)?

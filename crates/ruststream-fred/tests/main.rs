@@ -33,6 +33,7 @@ mod integration_pipeline;
 mod integration_pubsub;
 mod integration_redelivery;
 mod noop;
+mod own_envelope_fred;
 mod pipeline_batch;
 mod pipeline_bind;
 mod pipeline_list;
