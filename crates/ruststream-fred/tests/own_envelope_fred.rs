@@ -704,3 +704,44 @@ async fn the_publisher_answers_for_the_envelope_and_reports_its_refusal() -> Res
     }
     Ok(())
 }
+
+/// A name only a pattern subscription reads: a test's value is in that subscription's envelope.
+mod pattern {
+    use ruststream_fred::RedisPubSubPattern;
+
+    use super::*;
+
+    #[subscriber(RedisPubSubPattern::new("t.*"))]
+    async fn matched(order: &Order) -> HandlerOutcome {
+        let _ = order;
+        HandlerOutcome::ack()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_value_the_test_writes_is_read() -> Result<(), Failure> {
+        let own = Tenant::new("b");
+        let journal = own.journal();
+        let app = app!(RedisBroker::standalone(URL), |b| b
+            .include(matched.envelope(own.clone()))
+            .out_retry(RedisPubSubPublish::default().envelope(own))
+            .to("t.retry"));
+        let tb = TestApp::start(app).await?;
+        tb.broker::<RedisBroker>()
+            .message(&ORDER)
+            .to("t.eu")
+            .publish()
+            .await?;
+        tb.settle().await?;
+        journal.assert_all_of("b");
+        tb.broker::<RedisBroker>()
+            .subscriber("t.*")
+            .assert_called(1)
+            .with(&ORDER);
+        tb.broker::<RedisBroker>()
+            .published::<Order>("t.eu")
+            .assert_called_once()
+            .with(&ORDER);
+        tb.shutdown().await?;
+        Ok(())
+    }
+}
