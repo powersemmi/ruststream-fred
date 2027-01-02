@@ -153,7 +153,7 @@ impl<Env: Envelope> Form for StreamForm<Env> {
         }
         // As on the direct path: a claimed entry an envelope without headers cannot copy stays
         // pending.
-        if requeue && !Env::CARRIES_HEADERS && msg.redelivery_count().is_some() {
+        if requeue && msg.stays_pending() {
             drop(msg.into_settle());
             return Ok(());
         }
@@ -180,7 +180,7 @@ impl<Env: Envelope> Form for StreamForm<Env> {
             return Ok(());
         }
         let Some(cfg) = self.delay.as_ref() else {
-            if let RequeueMode::LeavePending { .. } = self.requeue {
+            if msg.stays_pending() {
                 drop(msg.into_settle());
                 return Ok(());
             }

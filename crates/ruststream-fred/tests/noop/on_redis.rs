@@ -67,6 +67,22 @@ async fn unheld_windowed(order: &Order, ctx: &mut Context<'_, (), Counts>) -> Ha
     HandlerOutcome::retry()
 }
 
+#[subscriber(RedisStream::reclaim("noop.unheld.later", IDLE).group("g").block(BLOCK))]
+async fn unheld_later(order: &Order, ctx: &mut Context<'_, (), Counts>) -> HandlerOutcome {
+    let _ = order;
+    let count = ctx.headers().get_str("redis-delivery-count");
+    ctx.state().push(count.unwrap_or_default());
+    HandlerOutcome::retry_after(DELAY)
+}
+
+#[subscriber(RedisStream::reclaim("noop.unheld.later.window", IDLE).group("g").block(BLOCK))]
+async fn unheld_later_windowed(order: &Order, ctx: &mut Context<'_, (), Counts>) -> HandlerOutcome {
+    let _ = order;
+    let count = ctx.headers().get_str("redis-delivery-count");
+    ctx.state().push(count.unwrap_or_default());
+    HandlerOutcome::retry_after(DELAY)
+}
+
 /// The count each delivery reported.
 #[derive(Clone, Default)]
 struct Counts(Arc<Mutex<Vec<String>>>);
@@ -146,6 +162,21 @@ unheld_cap!(
     "noop.unheld.window",
     "noop.unheld.window.dead",
     "noop-no-xclaim-window"
+);
+
+unheld_cap!(
+    live_a_delayed_reclaim_on_noop_without_the_right_to_renew_still_caps,
+    unheld_later,
+    "noop.unheld.later",
+    "noop.unheld.later.dead",
+    "noop-no-xclaim-later"
+);
+unheld_cap!(
+    live_a_delayed_windowed_reclaim_on_noop_without_the_right_to_renew_still_caps,
+    unheld_later_windowed.pipeline(),
+    "noop.unheld.later.window",
+    "noop.unheld.later.window.dead",
+    "noop-no-xclaim-later-window"
 );
 
 /// Appends an entry and leaves it pending on a consumer that is gone.
