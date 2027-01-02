@@ -25,7 +25,7 @@ use ruststream_fred::{ConnectedRedisBroker, DelayedRetry, Envelope, NoOp, RedisE
 use serde::{Deserialize, Serialize};
 
 use crate::live;
-use crate::live::acl::with_user;
+use crate::live::acl::{password, with_user};
 use crate::live::log::Log;
 
 const URL: &str = "redis://localhost:6379";

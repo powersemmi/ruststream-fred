@@ -113,7 +113,7 @@ macro_rules! unheld_cap {
                 let counts = Counts::default();
                 let state = counts.clone();
                 let broker = RedisBroker::standalone(&url)
-                    .credentials($user, "secret")
+                    .credentials($user, password())
                     .envelope(NoOp);
                 let app = RustStream::new(AppInfo::new("noop", "0.1.0"))
                     .on_startup(move |()| async move { Ok::<_, std::convert::Infallible>(state) })
