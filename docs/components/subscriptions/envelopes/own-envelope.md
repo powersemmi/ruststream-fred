@@ -18,7 +18,7 @@ A `claiming` stream [reads Redis's delivery count](../../acknowledgement/counts.
 A stream entry keeps the sealed value in `_payload` unless the envelope overrides `entry_field` or the other entry methods.
 A broker whose own envelope is one of the service's own, or `Framed` over a codec of the service's, registers itself with the test harness beside the tests: `ruststream::register_testable_broker!(RedisBroker<MyEnvelope>);`.
 The [default publisher](api:ruststream_fred::RedisDefaultPublisher) writes a retry copy, a dead letter, a reply and a `TestApp` publish in the envelope of the subscription that reads the name, with that subscription's value of it.
-Where two subscriptions of one name, such as two groups on a stream, hold two values of one type, the value of the subscription that opened first writes the name.
+Where two subscriptions read one name, such as two groups on a stream, and hold two values of one type, the value of the subscription that opened first writes the name.
 
 ## Example
 

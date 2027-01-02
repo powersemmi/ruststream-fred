@@ -108,25 +108,59 @@ impl Debug for Route {
 #[derive(Debug, Default)]
 pub(crate) struct Routes {
     table: RwLock<HashMap<String, Held>>,
-    /// Set once a list or a channel is recorded: before that every name is a stream.
+    /// Set once a name is recorded that is no stream in the broker's own envelope: before that
+    /// every name is one.
     foreign: AtomicBool,
 }
 
-/// A recorded route and the subscriptions that wrote it, opened or still opening: a name goes
-/// only when the last of them failed to open.
-#[derive(Debug)]
+/// What is recorded for one name. The route of a subscription that reads the name writes it, ahead
+/// of one that only dead-letters to it: the two may hold different values of one envelope type,
+/// and only the reader's is read there.
+#[derive(Debug, Default)]
 struct Held {
+    read: Option<Shared>,
+    dead_letter: Option<Shared>,
+}
+
+/// A recorded route and the subscriptions that wrote it, opened or still opening: it goes only when
+/// the last of them failed to open.
+#[derive(Debug)]
+struct Shared {
     route: Route,
     holders: usize,
+}
+
+/// What a subscription does with a name it records.
+#[derive(Debug, Clone, Copy)]
+enum Role {
+    Reads,
+    DeadLetters,
+}
+
+impl Held {
+    fn route(&self) -> Option<&Route> {
+        self.read
+            .as_ref()
+            .or(self.dead_letter.as_ref())
+            .map(|shared| &shared.route)
+    }
+
+    const fn of(&mut self, role: Role) -> &mut Option<Shared> {
+        match role {
+            Role::Reads => &mut self.read,
+            Role::DeadLetters => &mut self.dead_letter,
+        }
+    }
 }
 
 impl Routes {
     /// Records a subscription's own name and its dead-letter destination with `route`, when it
     /// opens: both or neither.
     ///
-    /// The first subscription to write a name keeps its route: two subscriptions that write one
-    /// name the same way share it. What this call recorded is let go of again unless the returned
-    /// [`Recorded`] is kept, so a subscription that fails to open leaves nothing behind.
+    /// Two subscriptions that write one name the same way share it. The first one to read it has
+    /// its route kept, and the first one to dead-letter to it where none reads it. What this call
+    /// recorded is let go of again unless the returned [`Recorded`] is kept, so a subscription
+    /// that fails to open leaves nothing behind.
     ///
     /// # Errors
     ///
@@ -140,9 +174,10 @@ impl Routes {
         route: &Route,
     ) -> Result<Recorded<'_>, RedisError> {
         let mut routes = self.table.write().expect("redis route table poisoned");
-        let names = std::iter::once(name).chain(dead_letter);
-        for written in names.clone() {
-            if let Some(Held { route: held, .. }) = routes.get(written)
+        let names = std::iter::once((name, Role::Reads))
+            .chain(dead_letter.map(|name| (name, Role::DeadLetters)));
+        for (written, _) in names.clone() {
+            if let Some(held) = routes.get(written).and_then(Held::route)
                 && !held.writes_like(route)
             {
                 return Err(RedisError::InvalidOptions(format!(
@@ -157,20 +192,20 @@ impl Routes {
             routes: self,
             added: Vec::new(),
         };
-        for written in names {
-            match routes.entry(written.to_owned()) {
-                Entry::Vacant(vacant) => {
+        for (written, role) in names {
+            match routes.entry(written.to_owned()).or_default().of(role) {
+                Some(shared) => shared.holders += 1,
+                vacant => {
                     if route.foreign() {
                         self.foreign.store(true, Ordering::Release);
                     }
-                    vacant.insert(Held {
+                    *vacant = Some(Shared {
                         route: route.clone(),
                         holders: 1,
                     });
                 }
-                Entry::Occupied(mut occupied) => occupied.get_mut().holders += 1,
             }
-            recorded.added.push(written.to_owned());
+            recorded.added.push((written.to_owned(), role));
         }
         drop(routes);
         Ok(recorded)
@@ -178,18 +213,25 @@ impl Routes {
 
     /// Lets go of the names a subscription that did not open wrote: a name another subscription
     /// shares, opened or still opening, stays.
-    fn forget(&self, names: &[String]) {
+    fn forget(&self, names: &[(String, Role)]) {
         // A route may hold the last value of a service's envelope, whose drop runs after the
         // lock is released: no code of a service runs under it.
         let mut removed = Vec::new();
         // A poisoned table is left as it is: a destructor does not panic.
         if let Ok(mut routes) = self.table.write() {
-            for name in names {
-                if let Entry::Occupied(mut held) = routes.entry(name.clone()) {
-                    held.get_mut().holders -= 1;
-                    if held.get().holders == 0 {
-                        removed.push(held.remove());
+            for (name, role) in names {
+                let Entry::Occupied(mut entry) = routes.entry(name.clone()) else {
+                    continue;
+                };
+                let recorded = entry.get_mut().of(*role);
+                if let Some(shared) = recorded {
+                    shared.holders -= 1;
+                    if shared.holders == 0 {
+                        removed.push(recorded.take());
                     }
+                }
+                if entry.get().route().is_none() {
+                    entry.remove();
                 }
             }
         }
@@ -207,7 +249,9 @@ impl Routes {
             .read()
             .expect("redis route table poisoned")
             .get(name)
-            .map_or(Route::STREAM, |held| held.route.clone())
+            .and_then(Held::route)
+            .cloned()
+            .unwrap_or(Route::STREAM)
     }
 }
 
@@ -216,7 +260,7 @@ impl Routes {
 #[must_use = "the routes are forgotten again unless kept"]
 pub(crate) struct Recorded<'a> {
     routes: &'a Routes,
-    added: Vec<String>,
+    added: Vec<(String, Role)>,
 }
 
 impl Recorded<'_> {
@@ -386,6 +430,32 @@ mod tests {
             .record_subscription("jobs", None, &Route::STREAM)
             .expect("the name is free again")
             .keep();
+    }
+
+    /// A reader that fails to open gives the name back to the subscription that dead-letters to it.
+    #[test]
+    fn a_reader_writes_a_dead_letter_name_while_it_is_recorded() {
+        let routes = Routes::default();
+        routes
+            .record_subscription("jobs", Some("jobs.dead"), &Route::STREAM)
+            .expect("record")
+            .keep();
+        let journal = Arc::new(Mutex::new(Vec::new()));
+        let reader = Route::Stream {
+            framing: Framing::of::<Watching, Watching>(&Watching {
+                routes: Arc::new(Routes::default()),
+                dropped_free: journal,
+            }),
+        };
+        let opening = routes
+            .record_subscription("jobs.dead", None, &reader)
+            .expect("one envelope type");
+        assert!(matches!(
+            routes.route("jobs.dead").framing(),
+            Framing::Service(_)
+        ));
+        drop(opening);
+        assert!(matches!(routes.route("jobs.dead").framing(), Framing::Own));
     }
 
     /// A subscription that fails to open lets go of the last value of its envelope, and the

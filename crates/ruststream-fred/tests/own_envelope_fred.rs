@@ -509,6 +509,84 @@ mod two_groups {
     }
 }
 
+/// A dead-letter name another subscription reads, through a value of its own. Only the reader
+/// reads the name, so its value writes it, whichever of the two opened first.
+mod dead_letter_reader {
+    use super::*;
+
+    macro_rules! moved {
+        ($module:ident, $($source:tt)+) => {
+            mod $module {
+                use super::*;
+
+                #[subscriber($($source)+)]
+                async fn fails(order: &Order) -> HandlerOutcome {
+                    let _ = order;
+                    HandlerOutcome::retry()
+                }
+
+                moved!(@reader $module);
+
+                #[tokio::test(start_paused = true)]
+                async fn a_named_value_before_the_reader() -> Result<(), Failure> {
+                    let reader = Tenant::new("b");
+                    let journal = reader.journal();
+                    let app = app!(RedisBroker::standalone(URL), |b| b
+                        .include(fails.envelope(Tenant::new("a")))
+                        .dead_letter("t")
+                        .include(dead.envelope(reader)));
+                    delivers!(app, RedisBroker, "in", 1);
+                    journal.assert_all_of("b");
+                    Ok(())
+                }
+
+                #[tokio::test(start_paused = true)]
+                async fn an_inherited_value_before_the_reader() -> Result<(), Failure> {
+                    let reader = Tenant::new("b");
+                    let journal = reader.journal();
+                    let app = app!(
+                        RedisBroker::standalone(URL).envelope(Tenant::new("a")),
+                        |b| b
+                            .include(fails)
+                            .dead_letter("t")
+                            .include(dead.envelope(reader))
+                    );
+                    delivers!(app, RedisBroker<Tenant>, "in", 1);
+                    journal.assert_all_of("b");
+                    Ok(())
+                }
+
+                #[tokio::test(start_paused = true)]
+                async fn the_reader_before_a_named_value() -> Result<(), Failure> {
+                    let reader = Tenant::new("b");
+                    let journal = reader.journal();
+                    let app = app!(RedisBroker::standalone(URL), |b| b
+                        .include(dead.envelope(reader))
+                        .include(fails.envelope(Tenant::new("a")))
+                        .dead_letter("t"));
+                    delivers!(app, RedisBroker, "in", 1);
+                    journal.assert_all_of("b");
+                    Ok(())
+                }
+            }
+        };
+        (@reader stream) => { moved!(@dead RedisStream::new("t").group("g").block(BLOCK)); };
+        (@reader list) => { moved!(@dead RedisList::new("t").block(BLOCK)); };
+        (@reader channel) => { moved!(@dead RedisPubSub::new("t")); };
+        (@dead $($source:tt)+) => {
+            #[subscriber($($source)+)]
+            async fn dead(order: &Order) -> HandlerOutcome {
+                let _ = order;
+                HandlerOutcome::ack()
+            }
+        };
+    }
+
+    moved!(stream, RedisStream::new("in").group("g").block(BLOCK));
+    moved!(list, RedisList::new("in").block(BLOCK));
+    moved!(channel, RedisPubSub::new("in"));
+}
+
 /// The same copies against a server: one of each form, on a broker of another envelope.
 mod on_redis {
     use fred::prelude::*;

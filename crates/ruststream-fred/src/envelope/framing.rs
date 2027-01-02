@@ -246,8 +246,8 @@ impl Framing {
 
     /// Whether two subscriptions recording these can share a name.
     ///
-    /// Envelopes of a service's own are compared by type, and the one recorded first goes on
-    /// writing: a service with two values of one type on a name starts.
+    /// Envelopes of a service's own are compared by type, so a service with two values of one type
+    /// on a name starts; the route table picks the one that writes.
     pub(crate) fn writes_like(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Own, Self::Own)
