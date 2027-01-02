@@ -68,6 +68,9 @@ pub(crate) const PAYLOAD_FIELD: &str = "_payload";
 /// itself with the test harness once, beside the tests:
 /// `ruststream::register_testable_broker!(RedisBroker<MyEnvelope>);`.
 ///
+/// The broker's default publisher writes a name in the envelope of the subscription that reads it,
+/// with that subscription's value.
+///
 /// # Examples
 ///
 /// A JSON line with the headers under `meta`, the layout another system on the same list writes:
